@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>MQTT 수업 모니터</title>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5/dist/mqtt.min.js"></script>
+<style>
+  body { font-family: -apple-system, "Malgun Gothic", sans-serif; margin: 20px; background: #f6f7f9; color: #222; }
+  h1 { font-size: 20px; margin: 0 0 12px; }
+  .bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 16px; }
+  input { padding: 6px 8px; border: 1px solid #ccc; border-radius: 6px; font-size: 14px; }
+  button { padding: 7px 14px; border: 0; border-radius: 6px; background: #1a7f5a; color: #fff; font-size: 14px; cursor: pointer; }
+  #state { font-size: 13px; color: #888; }
+  .grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; }
+  .tile { background: #fff; border: 2px solid #ddd; border-radius: 10px; padding: 10px; min-height: 80px; transition: background .4s; }
+  .tile b { display: block; margin-bottom: 6px; }
+  .tile small { color: #555; word-break: break-all; }
+  .tile.on { background: #8fd3a8; border-color: #1a7f5a; }
+  .tile.go { border-color: #1a7f5a; }
+  #log { margin-top: 16px; background: #fff; border: 1px solid #ddd; border-radius: 8px; height: 220px; overflow: auto; font: 12px Menlo, Consolas, monospace; padding: 8px; }
+</style>
+</head>
+<body>
+<h1>MQTT 수업 모니터</h1>
+<div class="bar">
+  브로커 IP <input id="ip" value="localhost" size="14">
+  포트 <input id="port" value="9001" size="5">
+  토픽 <input id="topic" value="#" size="10">
+  <button onclick="start()">연결</button>
+  <span id="state">연결 안 됨</span>
+</div>
+<div class="grid" id="grid"></div>
+<div id="log"></div>
+<script>
+const grid = document.getElementById('grid');
+const tiles = {};
+for (let i = 1; i <= 10; i++) {
+  const name = 'team' + String(i).padStart(2, '0');
+  const d = document.createElement('div');
+  d.className = 'tile';
+  d.innerHTML = `<b>${name}</b><small>대기</small>`;
+  grid.appendChild(d);
+  tiles[name] = d;
+}
+let client = null;
+function log(t) {
+  const el = document.getElementById('log');
+  el.textContent = new Date().toLocaleTimeString() + '  ' + t + '\n' + el.textContent;
+}
+function start() {
+  if (client) client.end(true);
+  const url = `ws://${ip.value}:${port.value}`;
+  state.textContent = '연결 중... ' + url;
+  client = mqtt.connect(url, { reconnectPeriod: 2000 });
+  client.on('connect', () => { state.textContent = '연결됨 ' + url; client.subscribe(topic.value); log('구독: ' + topic.value); });
+  client.on('error', e => state.textContent = '오류: ' + e.message);
+  client.on('close', () => state.textContent = '끊김 (다시 연결 시도)');
+  client.on('message', (t, m) => {
+    const text = m.toString();
+    log(`[${t}] ${text}`);
+    const key = Object.keys(tiles).find(k => t.startsWith(k) || text.startsWith(k));
+    if (!key) return;
+    const d = tiles[key];
+    d.querySelector('small').textContent = `${t} : ${text}`;
+    if (text === 'GO') d.classList.add('go');
+    d.classList.add('on');
+    setTimeout(() => d.classList.remove('on'), 1500);
+  });
+}
+</script>
+</body>
+</html>
