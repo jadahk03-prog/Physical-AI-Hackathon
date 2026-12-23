@@ -64,15 +64,19 @@ COLD_HALF_WIDTH = 0.85          # 처음 찾을 때: 차 정면 좌우 이 범�
 COLD_AHEAD = 1.3                # 처음 찾을 때 보는 앞쪽 거리
 
 # ---------------------------------------------------------------- 주행
-STRAIGHT_SPEED = 35
-MIN_SPEED = 28                  # 커브에서도 이 출력 밑으로는 줄이지 않는다
-LOOKAHEAD = 0.45                # ROI 하단에서 앞쪽 목표점까지 거리 (W). 빠를수록 멀어야 안정적이다
+STRAIGHT_SPEED = 45             # 직선 출력. 잘 달리면 5씩 올려 본다
+MIN_SPEED = 28                  # 커브/차선이 불확실할 때 출력. 이 밑으로는 줄이지 않는다
+SLOW_BEND = 0.25                # 곡률(1/W)이 이보다 작으면 직선 속도
+FULL_SLOW_BEND = 0.90           # 곡률이 이 이상이면 MIN_SPEED. 커브 진입이 늦으면 둘 다 내린다
+SPEED_UP_PER_S = 15.0           # 커브 탈출 후 가속 (출력/초). 천천히 올린다
+SPEED_DOWN_PER_S = 80.0         # 커브 진입 감속 (출력/초). 빠르게 줄인다
+LOOKAHEAD = 0.45                # ROI 하단에서 앞쪽 목표점까지 거리 (W), MIN_SPEED일 때
+LOOKAHEAD_FAST = 0.70           # STRAIGHT_SPEED일 때. 빠를수록 멀리 봐야 흔들리지 않는다
 AXLE_BEHIND = 0.60              # ROI 하단(ROI_BOTTOM 행)이 닿는 바닥에서 구동 바퀴축까지 거리 (W).
                                 # 카메라/ROI_BOTTOM을 바꾸면 다시 잰다: 실제 거리 / 차선 폭
 STEER_GAIN = 0.50               # 커브 바깥으로 밀리면 올리고, 좌우로 흔들리면 내린다
 MAX_TURN_RATIO = 0.65
 MAX_TURN_RATE = 90.0            # 초당 조향 변화 한도
-CURVE_SLOW_GAIN = 14.0
 LEFT_TRIM = 0.0
 RIGHT_TRIM = 0.0
 
@@ -355,9 +359,9 @@ class LaneTracker:
         return (offset + chord * np.sin(heading + half) + side * np.cos(angle),
                 chord * np.cos(heading + half) - side * np.sin(angle))
 
-    def steering_curvature(self):
+    def steering_curvature(self, lookahead=LOOKAHEAD):
         """목표점을 지나는 원호의 곡률 (pure pursuit). 오른쪽이 +."""
-        x, y = self.along(LOOKAHEAD)
+        x, y = self.along(lookahead)
         y = y + AXLE_BEHIND
         return float(2 * x / (x * x + y * y))
 
@@ -509,11 +513,19 @@ class VisionParkingDrive:
                 self.last_log = now
             return 0, 0
 
-        curvature = self.tracker.steering_curvature()
+        # 빠를수록 목표점을 멀리 둔다 (MIN_SPEED -> LOOKAHEAD, STRAIGHT_SPEED -> LOOKAHEAD_FAST)
+        fast = clamp((self.speed_command - MIN_SPEED) / max(1.0, STRAIGHT_SPEED - MIN_SPEED), 0.0, 1.0)
+        curvature = self.tracker.steering_curvature(LOOKAHEAD + fast * (LOOKAHEAD_FAST - LOOKAHEAD))
+        # 곡률이 클수록 느리게: SLOW_BEND 이하 = 직선 속도, FULL_SLOW_BEND 이상 = MIN_SPEED
         bend = max(abs(curvature), abs(self.tracker.path[2]))
-        desired = MIN_SPEED if not found else clamp(
-            STRAIGHT_SPEED - CURVE_SLOW_GAIN * bend, MIN_SPEED, STRAIGHT_SPEED)
-        self.speed_command += clamp(desired - self.speed_command, -4.0, 1.5)
+        slow = clamp((bend - SLOW_BEND) / (FULL_SLOW_BEND - SLOW_BEND), 0.0, 1.0)
+        desired = STRAIGHT_SPEED - slow * (STRAIGHT_SPEED - MIN_SPEED)
+        if not found:
+            desired = MIN_SPEED                     # 직전 경로로 버티는 중
+        elif self.tracker.sides != "LR":
+            desired = min(desired, (STRAIGHT_SPEED + MIN_SPEED) / 2)   # 한쪽 선만 보이면 조심
+        self.speed_command += clamp(desired - self.speed_command,
+                                    -SPEED_DOWN_PER_S * dt, SPEED_UP_PER_S * dt)
         limit = self.speed_command * MAX_TURN_RATIO
         target = clamp(self.speed_command * STEER_GAIN * curvature, -limit, limit)
         change = MAX_TURN_RATE * dt
@@ -594,7 +606,8 @@ class VisionParkingDrive:
         offset, heading, curve = self.tracker.path
         lines = (f"lane[{self.tracker.sides}] L/R={left}/{right}",
                  f"offset={offset:+.2f}W head={np.degrees(heading):+.0f}deg curve={curve:+.2f}",
-                 f"turn={self.turn_command:+.1f} blue={blue_area}px pillar={self.pillar_state}")
+                 f"speed={self.speed_command:.0f} turn={self.turn_command:+.1f} "
+                 f"blue={blue_area}px pillar={self.pillar_state}")
         for i, text in enumerate(lines):
             cv2.putText(view, text, (10, 28 + 24 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
         # 노란 화살표: 코드가 의도한 조향 방향 (오른쪽 = 오른쪽으로 돌려는 중)
