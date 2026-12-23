@@ -8,6 +8,7 @@
   python3 vision_parking_drive.py                    실제 주행
   python3 vision_parking_drive.py --record run.avi   주행하면서 카메라 영상 저장
   python3 vision_parking_drive.py --replay run.avi   모터 없이 확인 (run_result.avi 생성)
+  python3 vision_parking_drive.py --calibrate        카메라 위치를 바꾼 뒤 보정값 계산
 """
 
 import argparse
@@ -25,8 +26,9 @@ FLIP_HORIZONTAL = False         # 창의 화면이 실제와 좌우 반대로 �
 ROI_TOP, ROI_BOTTOM = 100, FRAME_HEIGHT
 ROI_LEFT, ROI_RIGHT = 0, FRAME_WIDTH    # 좌우는 화면 전체 사용 (최대 범위)
 
-# 직선 구간 영상에서 구한 카메라 보정값. 카메라 높이/각도를 바꾸면 다시 구해야 한다.
-FOCAL_PX = 700.0
+# 직선 구간 영상에서 구한 카메라 보정값. 카메라 높이/각도를 바꾸면 다시 구해야 한다:
+#   python3 vision_parking_drive.py --calibrate   (직선 차로 가운데에 차를 똑바로 두고)
+FOCAL_PX = 700.0                # 카메라 렌즈 값. 카메라를 바꾸지 않으면 그대로 둔다
 CAMERA_PITCH_DEG = 42.5         # 수평에서 아래로 숙인 각도
 LANE_WIDTH_PER_HEIGHT = 0.673   # 차선 폭 / 카메라 높이
 
@@ -51,6 +53,13 @@ PATH_SMOOTHING = 0.6            # 새 측정값 비중
 LOST_HOLD_SECONDS = 0.2         # 놓쳐도 이 시간은 직전 경로로 주행. 고속에서 늘리면 이탈한다
 RECHECK_FRAMES = 15             # 유실 후 이 프레임 동안 좌우를 바꿔 잡았는지 검사
 LOST_RESET_SECONDS = 1.5        # 이 시간이 지나면 처음부터 다시 탐색
+
+# ---------------------------------------------------------------- 현재 차로만 보기 (단위 W)
+VIEW_AHEAD = 2.0                # 이보다 먼 바닥(트랙 반대편 등)은 보지 않는다
+CORRIDOR_MARGIN = 0.22          # 추적 중: 현재 차로 양쪽 선 바깥으로 이만큼까지만 사용.
+                                # 옆 도로 선이 파랑(제외)으로 안 바뀌면 내리고, 커브에서 자기 선이 파랑이 되면 올린다
+COLD_HALF_WIDTH = 0.85          # 처음 찾을 때: 차 정면 좌우 이 범위만 사용 (차를 차로 안에 두고 출발)
+COLD_AHEAD = 1.3                # 처음 찾을 때 보는 앞쪽 거리
 
 # ---------------------------------------------------------------- 주행
 STRAIGHT_SPEED = 35
@@ -104,8 +113,12 @@ class LaneTracker:
         self.ground_x, self.ground_y = gx.astype(np.float32), gy.astype(np.float32)
         # 행마다 차선 폭 1W가 몇 픽셀인지 -> 허용 선 두께의 절반 (열 벡터, 행 단위)
         b = (np.arange(ROI_TOP, ROI_BOTTOM) - FRAME_HEIGHT / 2) / FOCAL_PX
-        px_per_w = FOCAL_PX * (self.sin + b * self.cos) * LANE_WIDTH_PER_HEIGHT
-        self.half_thickness = (MAX_LINE_THICKNESS_W * px_per_w / 2).astype(np.float32)[:, None]
+        depth = self.sin + b * self.cos         # 0 이하면 지평선 위 (바닥이 아님)
+        px_per_w = FOCAL_PX * np.maximum(depth, 1e-3) * LANE_WIDTH_PER_HEIGHT
+        self.half_thickness = np.maximum(MAX_LINE_THICKNESS_W * px_per_w / 2, 1.0).astype(
+            np.float32)[:, None]
+        # 바닥 앞쪽 거리는 행에만 의존한다. 너무 먼 행과 지평선 위 행은 통째로 버린다.
+        self.far_rows = (depth < 0.02) | (self.ground_y[:, 0] > VIEW_AHEAD)
         self.path = np.zeros(3)
         self.lane_width = 1.0       # 한쪽 선만 보일 때 반대쪽 선을 복원하는 폭
         self.tracking = False
@@ -142,6 +155,7 @@ class LaneTracker:
         # OPEN은 커브의 얇은 선까지 지우므로 쓰지 않는다. 끊긴 곳만 메운다.
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
         self.raw_mask = mask.copy()     # 디버그: 필터 전 HSV 마스크
+        mask[self.far_rows] = 0
         # 선 두께(테두리까지 거리 x2)가 그 높이의 허용 두께보다 큰 부분만 덩어리로 본다.
         # 가까운 쪽(화면 아래)은 선이 두껍게 보이므로 허용 두께도 행마다 커진다.
         inside = cv2.distanceTransform(mask, cv2.DIST_L2, 3)
@@ -167,6 +181,20 @@ class LaneTracker:
         cell = (np.floor(x / 0.05).astype(np.int64) + 1000) * 10000 + np.floor(y / 0.05).astype(np.int64)
         _, inverse, counts = np.unique(cell, return_inverse=True, return_counts=True)
         return np.column_stack((np.bincount(inverse, x) / counts, np.bincount(inverse, y) / counts))
+
+    def lane_corridor(self, mask):
+        """현재 주행 차로 안(양쪽 선 + 여유)의 픽셀만 남긴다. 옆 도로/트랙 반대편 선 제거용."""
+        index = np.flatnonzero(mask)
+        inside = np.zeros(mask.size, np.uint8)
+        if index.size:
+            x, y = self.ground_x.ravel()[index], self.ground_y.ravel()[index]
+            if self.tracking:
+                distance, valid = self.lateral(np.column_stack((x, y)), self.path)
+                keep = valid & (np.abs(distance) <= self.lane_width / 2 + CORRIDOR_MARGIN)
+            else:
+                keep = (np.abs(x) <= COLD_HALF_WIDTH) & (y <= COLD_AHEAD)
+            inside[index[keep]] = 255
+        return inside.reshape(mask.shape)
 
     # ----- 경로 맞추기
     @staticmethod
@@ -235,17 +263,19 @@ class LaneTracker:
 
         차선 폭만큼 옆으로 옮긴 경로가 양쪽 선을 모두 설명할 때만 바꾼다.
         """
-        if len(self.points) < MIN_FIT_POINTS:
+        # 차로 밖으로 밀렸을 수 있으므로 차로 필터 전의 점을 쓴다.
+        points = self.ground_points(self.mask)
+        if len(points) < MIN_FIT_POINTS:
             return False
         best = None
         for shift in (-self.lane_width, self.lane_width):
             start = self.path + np.array([shift, 0.0, 0.0])
             for curve in (0.0, -0.6, 0.6):
-                result = self.refine(self.points, start + np.array([0.0, 0.0, curve]), start)
+                result = self.refine(points, start + np.array([0.0, 0.0, curve]), start)
                 if result is None:
                     continue
                 path, support, inlier, distance = result
-                spans = [np.ptp(self.points[side], axis=0).max() if side.sum() >= 6 else 0.0
+                spans = [np.ptp(points[side], axis=0).max() if side.sum() >= 6 else 0.0
                          for side in (inlier & (distance < 0), inlier & (distance > 0))]
                 if min(spans) > 0.35 and abs(path[0]) < 0.8 and (best is None or support > best[0]):
                     best = (support, path)
@@ -256,7 +286,8 @@ class LaneTracker:
 
     def track(self, frame):
         mask = self.yellow_mask(frame)
-        points = self.ground_points(mask)
+        self.lane_mask = self.lane_corridor(mask)
+        points = self.ground_points(self.lane_mask)
         self.mask, self.points, self.sides, self.width = mask, points, "--", None
         if len(points) < (MIN_TRACK_POINTS if self.tracking else MIN_FIT_POINTS):
             return False
@@ -328,9 +359,22 @@ class LaneTracker:
 
     def draw(self, frame):
         view = frame.copy()
-        view[ROI_TOP:ROI_BOTTOM, ROI_LEFT:ROI_RIGHT][self.mask > 0] = (255, 0, 255)
-        t = np.linspace(0, 1.8, 40)
+        roi = view[ROI_TOP:ROI_BOTTOM, ROI_LEFT:ROI_RIGHT]
+        roi[self.mask > 0] = (255, 120, 0)          # 파랑: 노란색이지만 현재 차로 밖이라 제외
+        roi[self.lane_mask > 0] = (255, 0, 255)     # 보라: 차선 계산에 사용
+        t = np.linspace(0, min(1.8, VIEW_AHEAD), 40)
         half = self.lane_width / 2
+        # 회색: 현재 차로로 인정하는 범위 (이 밖의 노란 픽셀은 무시)
+        if self.tracking:
+            for side in (-half - CORRIDOR_MARGIN, half + CORRIDOR_MARGIN):
+                u, v = self.to_image(*self.along(t, side))
+                line = np.clip(np.column_stack((u, v)), -5000, 5000).astype(np.int32)
+                cv2.polylines(view, [line], False, (160, 160, 160), 1)
+        else:
+            corners = [(-COLD_HALF_WIDTH, 0), (-COLD_HALF_WIDTH, COLD_AHEAD),
+                       (COLD_HALF_WIDTH, COLD_AHEAD), (COLD_HALF_WIDTH, 0)]
+            u, v = self.to_image(*np.array(corners).T)
+            cv2.polylines(view, [np.column_stack((u, v)).astype(np.int32)], True, (160, 160, 160), 1)
         # 초록: 실제로 보이는 선, 주황: 차선 폭으로 복원한 선, 빨강: 주행 중심
         seen, guessed = (0, 255, 0), (0, 165, 255)
         for side, color in ((-half, seen if "L" in self.sides else guessed), (0.0, (0, 0, 255)),
@@ -341,11 +385,15 @@ class LaneTracker:
         return view
 
     def draw_mask(self):
-        """HSV 마스크: 흰색=차선 후보로 사용, 빨강=두께/크기 필터가 지운 노란 픽셀."""
+        """HSV 마스크. 흰색=사용, 파랑=현재 차로 밖이라 제외, 빨강=두께/크기/거리 필터가 제거."""
         view = np.zeros((*self.raw_mask.shape, 3), np.uint8)
         view[self.raw_mask > 0] = (0, 0, 255)
-        view[self.mask > 0] = (255, 255, 255)
-        cv2.putText(view, "white=used  red=removed by filter", (10, 25),
+        view[self.mask > 0] = (255, 120, 0)
+        view[self.lane_mask > 0] = (255, 255, 255)
+        far = np.flatnonzero(~self.far_rows)
+        if far.size and far[0] > 0:                 # 이 선 위쪽은 너무 멀어서 보지 않음
+            cv2.line(view, (0, int(far[0])), (view.shape[1] - 1, int(far[0])), (0, 0, 160), 1)
+        cv2.putText(view, "white=used  blue=outside lane  red=filtered", (10, 25),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
         return view
 
@@ -563,12 +611,93 @@ class VisionParkingDrive:
                 cv2.destroyAllWindows()
 
 
+def fit_line_x(mask, x_offset):
+    """마스크의 노란 픽셀로 x = p*y + q 직선을 맞춘다 (먼 점 제외 후 다시 맞춤)."""
+    ys, xs = np.nonzero(mask)
+    if len(xs) < 200:
+        return None
+    xs = xs + x_offset
+    p, q = np.polyfit(ys, xs, 1)
+    near = np.abs(xs - (p * ys + q)) < 15
+    if near.sum() < 150:
+        return None
+    return np.polyfit(ys[near], xs[near], 1)
+
+
+def calibrate(source=None):
+    """직선 차로 가운데에 차를 똑바로 두고 실행한다. 모터는 움직이지 않는다.
+
+    좌우 노란 선의 소실점 높이로 카메라 숙임 각도를, 화면 맨 아래에서 두 선 사이
+    픽셀 폭으로 '차선 폭 / 카메라 높이'를 구한다. 다른 도로 선이 안 보이게 둔다.
+    """
+    cap = cv2.VideoCapture(CAMERA_INDEX if source is None else source)
+    if not cap.isOpened():
+        raise RuntimeError("카메라(또는 영상 파일)를 열 수 없습니다.")
+    if source is None:
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_WIDTH)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)
+    pitches, ratios, vanish_x = [], [], []
+    low, high = YELLOW_HUE
+    top, bottom, mid = FRAME_HEIGHT // 2, FRAME_HEIGHT - 1, FRAME_WIDTH // 2
+    for _ in range(60):
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            break
+        frame = cv2.resize(frame, (FRAME_WIDTH, FRAME_HEIGHT))
+        if FLIP_HORIZONTAL and source is None:
+            frame = cv2.flip(frame, 1)
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        mask = cv2.bitwise_or(
+            cv2.inRange(hsv, (low, *YELLOW_NORMAL_SV), (high, 255, 255)),
+            cv2.inRange(hsv, (low, *YELLOW_BRIGHT_SV), (high, 255, 255)))
+        mask[:top] = 0                          # 가까운 아래쪽 절반만 사용
+        left, right = fit_line_x(mask[:, :mid], 0), fit_line_x(mask[:, mid:], mid)
+        if SHOW_WINDOWS:
+            view = frame.copy()
+            for fit in (left, right):
+                if fit is not None:
+                    p, q = fit
+                    cv2.line(view, (int(p * top + q), top), (int(p * bottom + q), bottom), (0, 0, 255), 2)
+            cv2.imshow("Calibrate", view)
+            cv2.waitKey(1)
+        if left is None or right is None or abs(left[0] - right[0]) < 1e-3:
+            continue
+        vy = (right[1] - left[1]) / (left[0] - right[0])
+        width = (right[0] - left[0]) * bottom + (right[1] - left[1])
+        pitch = np.arctan((FRAME_HEIGHT / 2 - vy) / FOCAL_PX)
+        depth = np.sin(pitch) + (bottom - FRAME_HEIGHT / 2) / FOCAL_PX * np.cos(pitch)
+        pitches.append(np.degrees(pitch))
+        ratios.append(width / (FOCAL_PX * depth))
+        vanish_x.append(left[0] * vy + left[1])
+    cap.release()
+    if SHOW_WINDOWS:
+        cv2.destroyAllWindows()
+    if len(pitches) < 5:
+        print("양쪽 노란 선을 찾지 못했습니다. 차를 직선 차로 가운데에 두고 다시 실행하세요.")
+        return
+    pitch, ratio = float(np.median(pitches)), float(np.median(ratios))
+    horizon = FRAME_HEIGHT / 2 - FOCAL_PX * np.tan(np.radians(pitch))
+    print(f"측정 {len(pitches)}프레임. 파일 위쪽 값을 이렇게 바꾸세요:")
+    print(f"  CAMERA_PITCH_DEG = {pitch:.1f}")
+    print(f"  LANE_WIDTH_PER_HEIGHT = {ratio:.3f}")
+    print(f"(흔들림: 각도 ±{np.std(pitches):.1f}도, 폭 ±{np.std(ratios):.3f}. 크면 차를 고정하고 다시)")
+    print(f"지평선은 화면 y={horizon:.0f}. ROI_TOP({ROI_TOP})은 이보다 아래여야 합니다.")
+    shift = float(np.median(vanish_x)) - FRAME_WIDTH / 2
+    if abs(shift) > 25:
+        print(f"주의: 소실점이 가운데서 {shift:+.0f}px 벗어남. 차가 비스듬하거나 카메라가 돌아가 있습니다.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--replay", help="모터 없이 확인할 영상 파일")
     parser.add_argument("--record", help="카메라 영상을 저장할 .avi 파일")
+    parser.add_argument("--calibrate", nargs="?", const="", metavar="VIDEO",
+                        help="카메라 보정값 계산 (영상 파일을 주면 그 영상으로)")
     args = parser.parse_args()
+    if args.calibrate is not None:
+        calibrate(args.calibrate or None)
+        return
     car = None
     try:
         car = VisionParkingDrive(replay=args.replay, record=args.record)
