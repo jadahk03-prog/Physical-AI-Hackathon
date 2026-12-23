@@ -16,13 +16,16 @@ from HandsON_BuildHat_API import DistanceSensor, MotorPair
 # Camera and lane settings (pixel thresholds are for 640x480 processing).
 CAMERA_INDEX = 0
 FRAME_WIDTH, FRAME_HEIGHT = 640, 480
-ROI_TOP, ROI_BOTTOM = 270, 450
+ROI_TOP, ROI_BOTTOM = 150, 470
 YELLOW_LOWER = np.array([20, 80, 120], dtype=np.uint8)
 YELLOW_UPPER = np.array([40, 255, 255], dtype=np.uint8)
-INITIAL_LANE_WIDTH_PX = 380
+INITIAL_LANE_WIDTH_PX = 260
+MIN_LANE_WIDTH_PX = 140
+MAX_LANE_WIDTH_PX = 460
 WINDOW_COUNT = 9
 WINDOW_MARGIN = 45
 WINDOW_MIN_PIXELS = 18
+LANE_EDGE_MARGIN_PX = 55
 
 # Differential drive commands: values are motor power, not measured speed.
 STRAIGHT_SPEED = 35
@@ -86,6 +89,7 @@ class VisionParkingDrive:
         print(f"카메라 요청 {FRAME_WIDTH}x{FRAME_HEIGHT}, 드라이버 보고값 {actual_w}x{actual_h}")
 
         self.lane_width = float(INITIAL_LANE_WIDTH_PX)
+        self.last_center_near = FRAME_WIDTH / 2
         self.previous_error = 0.0
         self.previous_time = None
         self.speed_command = float(MIN_SPEED)
@@ -128,21 +132,27 @@ class VisionParkingDrive:
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
         binary = (mask > 0).astype(np.uint8)
         nonzero_y, nonzero_x = binary.nonzero()
+        # Keep only plausible lane pixels around the last estimated center.
+        # This rejects yellow floor/edge markings outside the drivable lane.
+        center_seed = self.last_center_near
+        half_width = self.lane_width * 0.5
+        x_grid = np.arange(FRAME_WIDTH)[None, :]
+        lane_region = ((x_grid >= center_seed - half_width - LANE_EDGE_MARGIN_PX)
+                       & (x_grid <= center_seed + half_width + LANE_EDGE_MARGIN_PX))
+        binary = (binary & lane_region.astype(np.uint8)).astype(np.uint8)
+        nonzero_y, nonzero_x = binary.nonzero()
         histogram = np.sum(binary[binary.shape[0] // 2:, :], axis=0)
-        midpoint = FRAME_WIDTH // 2
-        left_base = int(np.argmax(histogram[:midpoint]))
-        right_base = int(np.argmax(histogram[midpoint:]) + midpoint)
+        midpoint = int(clamp(center_seed, FRAME_WIDTH * 0.25, FRAME_WIDTH * 0.75))
+        left_range = histogram[max(0, midpoint - int(MAX_LANE_WIDTH_PX)):midpoint]
+        right_range = histogram[midpoint:min(FRAME_WIDTH, midpoint + int(MAX_LANE_WIDTH_PX))]
+        left_base = (int(np.argmax(left_range) + max(0, midpoint - int(MAX_LANE_WIDTH_PX)))
+                     if left_range.size else 0)
+        right_offset = midpoint
+        right_base = (int(np.argmax(right_range) + right_offset) if right_range.size else midpoint)
         left_current = left_base if histogram[left_base] >= WINDOW_MIN_PIXELS else None
         right_current = right_base if histogram[right_base] >= WINDOW_MIN_PIXELS else None
         if left_current is None and right_current is None:
-            peaks = np.flatnonzero(histogram >= WINDOW_MIN_PIXELS)
-            if not len(peaks):
-                return None, 0.0, 0.0, mask, (None, None)
-            peak = int(peaks[np.argmax(histogram[peaks])])
-            if peak < midpoint:
-                left_current = peak
-            else:
-                right_current = peak
+            return None, 0.0, 0.0, mask, (None, None)
 
         left_ids, right_ids = [], []
         window_h = max(1, roi.shape[0] // WINDOW_COUNT)
@@ -185,8 +195,15 @@ class VisionParkingDrive:
         if left_fit is not None and right_fit is not None:
             left_near, right_near = xpos(left_fit, y_near), xpos(right_fit, y_near)
             measured = right_near - left_near
-            if 0.35 * FRAME_WIDTH <= measured <= 0.98 * FRAME_WIDTH:
+            if MIN_LANE_WIDTH_PX <= measured <= MAX_LANE_WIDTH_PX:
                 self.lane_width = 0.8 * self.lane_width + 0.2 * measured
+            else:
+                # Two unrelated yellow regions are not a lane pair.
+                if abs(left_near - center_seed) < abs(right_near - center_seed):
+                    right_fit = None
+                else:
+                    left_fit = None
+        if left_fit is not None and right_fit is not None:
             center_near = (left_near + right_near) / 2
             center_far = (xpos(left_fit, y_far) + xpos(right_fit, y_far)) / 2
             center_quarter = (xpos(left_fit, roi.shape[0] * 0.25)
@@ -202,6 +219,7 @@ class VisionParkingDrive:
         else:
             return None, 0.0, 0.0, mask, (None, None)
 
+        self.last_center_near = center_near
         error = center_near - FRAME_WIDTH / 2
         heading = (center_near - center_far) / max(1.0, y_near - y_far)
         curve = abs(center_near - 2 * center_far + center_quarter) / FRAME_WIDTH
