@@ -5,9 +5,9 @@
 중심 경로(원호) 하나를 맞춘다. 거리 단위 W는 차선 폭(노란 선 사이 거리)이다.
 
 실행:
-  python3 lane_parking_drive.py                    실제 주행
-  python3 lane_parking_drive.py --record run.avi   주행하면서 카메라 영상 저장
-  python3 lane_parking_drive.py --replay run.avi   모터 없이 확인 (run_result.avi 생성)
+  python3 vision_parking_drive.py                    실제 주행
+  python3 vision_parking_drive.py --record run.avi   주행하면서 카메라 영상 저장
+  python3 vision_parking_drive.py --replay run.avi   모터 없이 확인 (run_result.avi 생성)
 """
 
 import argparse
@@ -21,7 +21,7 @@ import numpy as np
 # ---------------------------------------------------------------- 카메라
 CAMERA_INDEX = 0
 FRAME_WIDTH, FRAME_HEIGHT = 640, 480
-FLIP_HORIZONTAL = True
+FLIP_HORIZONTAL = False         # 창의 화면이 실제와 좌우 반대로 보일 때만 True
 ROI_TOP, ROI_BOTTOM = 100, FRAME_HEIGHT
 ROI_LEFT, ROI_RIGHT = 0, FRAME_WIDTH    # 좌우는 화면 전체 사용 (최대 범위)
 
@@ -34,7 +34,8 @@ LANE_WIDTH_PER_HEIGHT = 0.673   # 차선 폭 / 카메라 높이
 YELLOW_HUE = (18, 38)
 YELLOW_NORMAL_SV = (80, 90)     # 보통 밝기의 선: 채도, 명도 하한
 YELLOW_BRIGHT_SV = (45, 150)    # 빛에 하얗게 뜬 선: 채도, 명도 하한
-MAX_LINE_THICKNESS_PX = 25      # 이보다 두꺼운 노란 덩어리(나무 등)는 제거
+MAX_LINE_THICKNESS_W = 0.18     # 차선 폭 대비 이보다 두꺼운 노란 덩어리(나무 등)는 제거.
+                                # 마스크 창에서 진짜 선이 빨강(제거)으로 보이면 올린다
 
 # ---------------------------------------------------------------- 경로 추적 (단위 W)
 FIT_GATE = 0.16                 # 예상 선 위치에서 이만큼 안에 있는 점만 사용
@@ -82,7 +83,7 @@ PARK_REVERSE_SECONDS = 1.40
 PARK_COUNTERTURN_SECONDS = 0.60
 PARK_SETTLE_SECONDS = 0.50
 
-SHOW_WINDOWS = False
+SHOW_WINDOWS = True
 LOG_INTERVAL_SECONDS = 0.5
 
 
@@ -101,6 +102,10 @@ class LaneTracker:
         xs, ys = np.meshgrid(np.arange(ROI_LEFT, ROI_RIGHT), np.arange(ROI_TOP, ROI_BOTTOM))
         gx, gy = self.to_ground(xs, ys)
         self.ground_x, self.ground_y = gx.astype(np.float32), gy.astype(np.float32)
+        # 행마다 차선 폭 1W가 몇 픽셀인지 -> 허용 선 두께의 절반 (열 벡터, 행 단위)
+        b = (np.arange(ROI_TOP, ROI_BOTTOM) - FRAME_HEIGHT / 2) / FOCAL_PX
+        px_per_w = FOCAL_PX * (self.sin + b * self.cos) * LANE_WIDTH_PER_HEIGHT
+        self.half_thickness = (MAX_LINE_THICKNESS_W * px_per_w / 2).astype(np.float32)[:, None]
         self.path = np.zeros(3)
         self.lane_width = 1.0       # 한쪽 선만 보일 때 반대쪽 선을 복원하는 폭
         self.tracking = False
@@ -136,11 +141,15 @@ class LaneTracker:
             cv2.inRange(hsv, (low, *YELLOW_BRIGHT_SV), (high, 255, 255)))
         # OPEN은 커브의 얇은 선까지 지우므로 쓰지 않는다. 끊긴 곳만 메운다.
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
-        size = MAX_LINE_THICKNESS_PX
-        thick = cv2.erode(mask, np.ones((size, size), np.uint8))
-        if thick.any():
-            thick = cv2.dilate(thick, np.ones((size + 8, size + 8), np.uint8))
-            mask[thick > 0] = 0
+        self.raw_mask = mask.copy()     # 디버그: 필터 전 HSV 마스크
+        # 선 두께(테두리까지 거리 x2)가 그 높이의 허용 두께보다 큰 부분만 덩어리로 본다.
+        # 가까운 쪽(화면 아래)은 선이 두껍게 보이므로 허용 두께도 행마다 커진다.
+        inside = cv2.distanceTransform(mask, cv2.DIST_L2, 3)
+        core = np.where(inside > self.half_thickness, 0, 255).astype(np.uint8)
+        if (core == 0).any():
+            # 덩어리 중심에서 반 두께 안쪽(= 덩어리 자신)만 지운다. 붙어 있는 차선은 남는다.
+            to_core = cv2.distanceTransform(core, cv2.DIST_L2, 3)
+            mask[to_core <= self.half_thickness + 2] = 0
         count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
         x, y, w, h = stats[:, 0], stats[:, 1], stats[:, 2], stats[:, 3]
         # 화면 가장자리에 걸친 조각은 잘린 차선일 수 있으므로 짧아도 남긴다.
@@ -331,6 +340,15 @@ class LaneTracker:
             cv2.polylines(view, [line], False, color, 2)
         return view
 
+    def draw_mask(self):
+        """HSV 마스크: 흰색=차선 후보로 사용, 빨강=두께/크기 필터가 지운 노란 픽셀."""
+        view = np.zeros((*self.raw_mask.shape, 3), np.uint8)
+        view[self.raw_mask > 0] = (0, 0, 255)
+        view[self.mask > 0] = (255, 255, 255)
+        cv2.putText(view, "white=used  red=removed by filter", (10, 25),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+        return view
+
 
 class VisionParkingDrive:
     def __init__(self, replay=None, record=None):
@@ -506,15 +524,31 @@ class VisionParkingDrive:
 
             left, right = self.drive_lane(frame, now)
             if SHOW_WINDOWS or self.replay is not None:
-                view = self.tracker.draw(frame)
-                cv2.putText(view, f"{self.tracker.sides} L/R={left}/{right}", (10, 28),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+                view = self.debug_view(frame, left, right, blue_area)
                 if self.result is not None:
                     self.result.write(view)
                 else:
                     cv2.imshow("Vision lane drive", view)
+                    cv2.imshow("Yellow mask", self.tracker.draw_mask())
                     if cv2.waitKey(1) & 0xFF == ord("q"):
                         break
+
+    def debug_view(self, frame, left, right, blue_area):
+        view = self.tracker.draw(frame)
+        cv2.rectangle(view, (ROI_LEFT, ROI_TOP), (ROI_RIGHT - 1, ROI_BOTTOM - 1), (0, 255, 0), 1)
+        x1, y1, x2, y2 = BLUE_ROI
+        cv2.rectangle(view, (x1, y1), (x2, y2), (255, 0, 0), 1)
+        offset, heading, curve = self.tracker.path
+        lines = (f"lane[{self.tracker.sides}] L/R={left}/{right}",
+                 f"offset={offset:+.2f}W head={np.degrees(heading):+.0f}deg curve={curve:+.2f}",
+                 f"turn={self.turn_command:+.1f} blue={blue_area}px pillar={self.pillar_state}")
+        for i, text in enumerate(lines):
+            cv2.putText(view, text, (10, 28 + 24 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+        # 노란 화살표: 코드가 의도한 조향 방향 (오른쪽 = 오른쪽으로 돌려는 중)
+        cx, cy = FRAME_WIDTH // 2, FRAME_HEIGHT - 20
+        tip = int(clamp(cx + 6 * self.turn_command, 20, FRAME_WIDTH - 20))
+        cv2.arrowedLine(view, (cx, cy), (tip, cy), (0, 255, 255), 4, tipLength=0.3)
+        return view
 
     def close(self):
         try:
