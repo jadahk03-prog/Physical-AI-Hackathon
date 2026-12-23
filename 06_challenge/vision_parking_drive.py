@@ -24,6 +24,8 @@ CAMERA_INDEX = 0
 FRAME_WIDTH, FRAME_HEIGHT = 640, 480
 FLIP_HORIZONTAL = False         # 창의 화면이 실제와 좌우 반대로 보일 때만 True
 ROI_TOP, ROI_BOTTOM = 100, FRAME_HEIGHT
+# 차체가 화면 아래에 보이면 ROI_BOTTOM을 차체 바로 위 y로 올린다. 차선/파란색/보정 모두
+# 그 위만 보고, LOOKAHEAD/AXLE_BEHIND 등 거리도 ROI_BOTTOM 행이 닿는 바닥에서 잰다.
 ROI_LEFT, ROI_RIGHT = 0, FRAME_WIDTH    # 좌우는 화면 전체 사용 (최대 범위)
 
 # 직선 구간 영상에서 구한 카메라 보정값. 카메라 높이/각도를 바꾸면 다시 구해야 한다:
@@ -64,8 +66,9 @@ COLD_AHEAD = 1.3                # 처음 찾을 때 보는 앞쪽 거리
 # ---------------------------------------------------------------- 주행
 STRAIGHT_SPEED = 35
 MIN_SPEED = 28                  # 커브에서도 이 출력 밑으로는 줄이지 않는다
-LOOKAHEAD = 0.45                # 화면 하단에서 앞쪽 목표점까지 거리 (W). 빠를수록 멀어야 안정적이다
-AXLE_BEHIND = 0.60              # 화면 하단에서 뒤쪽 바퀴축까지 거리 (W)
+LOOKAHEAD = 0.45                # ROI 하단에서 앞쪽 목표점까지 거리 (W). 빠를수록 멀어야 안정적이다
+AXLE_BEHIND = 0.60              # ROI 하단(ROI_BOTTOM 행)이 닿는 바닥에서 구동 바퀴축까지 거리 (W).
+                                # 카메라/ROI_BOTTOM을 바꾸면 다시 잰다: 실제 거리 / 차선 폭
 STEER_GAIN = 0.50               # 커브 바깥으로 밀리면 올리고, 좌우로 흔들리면 내린다
 MAX_TURN_RATIO = 0.65
 MAX_TURN_RATE = 90.0            # 초당 조향 변화 한도
@@ -107,7 +110,8 @@ class LaneTracker:
         pitch = np.radians(CAMERA_PITCH_DEG)
         self.sin, self.cos = np.sin(pitch), np.cos(pitch)
         self.y_bottom = 0.0
-        self.y_bottom = self.to_ground(FRAME_WIDTH / 2, FRAME_HEIGHT - 1)[1]
+        # 바닥 앞뒤 거리 0 = ROI 맨 아래 행이 닿는 바닥 (차체에 가려지지 않는 가장 가까운 곳)
+        self.y_bottom = self.to_ground(FRAME_WIDTH / 2, ROI_BOTTOM - 1)[1]
         xs, ys = np.meshgrid(np.arange(ROI_LEFT, ROI_RIGHT), np.arange(ROI_TOP, ROI_BOTTOM))
         gx, gy = self.to_ground(xs, ys)
         self.ground_x, self.ground_y = gx.astype(np.float32), gy.astype(np.float32)
@@ -458,6 +462,7 @@ class VisionParkingDrive:
 
     def detect_blue_finish(self, frame):
         x1, y1, x2, y2 = BLUE_ROI
+        y2 = min(y2, ROI_BOTTOM)                    # 차체의 파란 부품은 보지 않는다
         hsv = cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2HSV)
         mask = cv2.inRange(hsv, BLUE_LOWER, BLUE_UPPER)
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
@@ -585,7 +590,7 @@ class VisionParkingDrive:
         view = self.tracker.draw(frame)
         cv2.rectangle(view, (ROI_LEFT, ROI_TOP), (ROI_RIGHT - 1, ROI_BOTTOM - 1), (0, 255, 0), 1)
         x1, y1, x2, y2 = BLUE_ROI
-        cv2.rectangle(view, (x1, y1), (x2, y2), (255, 0, 0), 1)
+        cv2.rectangle(view, (x1, y1), (x2, min(y2, ROI_BOTTOM - 1)), (255, 0, 0), 1)
         offset, heading, curve = self.tracker.path
         lines = (f"lane[{self.tracker.sides}] L/R={left}/{right}",
                  f"offset={offset:+.2f}W head={np.degrees(heading):+.0f}deg curve={curve:+.2f}",
@@ -638,7 +643,8 @@ def calibrate(source=None):
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)
     pitches, ratios, vanish_x = [], [], []
     low, high = YELLOW_HUE
-    top, bottom, mid = FRAME_HEIGHT // 2, FRAME_HEIGHT - 1, FRAME_WIDTH // 2
+    # 차체를 피해 ROI_BOTTOM 위쪽 일부만 쓴다. 폭은 맨 아래 행까지 직선을 연장해 잰다.
+    top, bottom, mid = min(FRAME_HEIGHT // 2, ROI_BOTTOM - 120), FRAME_HEIGHT - 1, FRAME_WIDTH // 2
     for _ in range(60):
         ok, frame = cap.read()
         if not ok or frame is None:
@@ -650,7 +656,8 @@ def calibrate(source=None):
         mask = cv2.bitwise_or(
             cv2.inRange(hsv, (low, *YELLOW_NORMAL_SV), (high, 255, 255)),
             cv2.inRange(hsv, (low, *YELLOW_BRIGHT_SV), (high, 255, 255)))
-        mask[:top] = 0                          # 가까운 아래쪽 절반만 사용
+        mask[:top] = 0                          # 가까운 아래쪽만 사용
+        mask[ROI_BOTTOM:] = 0                   # 차체 제외
         left, right = fit_line_x(mask[:, :mid], 0), fit_line_x(mask[:, mid:], mid)
         if SHOW_WINDOWS:
             view = frame.copy()
