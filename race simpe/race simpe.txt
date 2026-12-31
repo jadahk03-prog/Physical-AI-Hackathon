@@ -1,0 +1,658 @@
+race simpe
+
+#!/usr/bin/env python3
+"""간소화 주행 버전 (MQTT 없음 + YOLO 표지판 감지 + 주차1 + 실시간 디버깅).
+
+통합된 race_drive.py의 고속 구간 속도 프로필 · HSV+Lab 노란선 검출 · 2-원호 LaneTracker ·
+듀얼 룩어헤드 차동 조향 · 학습 모델(best_ncnn_model, stop-sign-13) · 주차1(두 기둥)을
+실시간 디버그 창 2개와 함께 실행합니다.
+
+실행:
+  /home/pi/env/bin/python race_simple.py                   고속 주행 + YOLO 3초 정지 + 주차1 + 디버깅 창
+  /home/pi/env/bin/python race_simple.py --no-park         주차 없이 주행 + YOLO만
+  /home/pi/env/bin/python race_simple.py --no-yolo         YOLO 끄고 차선 + 주차1만
+  /home/pi/env/bin/python race_simple.py --speed 80 45     직선/코너 속도 지정
+  /home/pi/env/bin/python race_simple.py --no-motor        모터 끄고 카메라/마스크/경로/YOLO만 확인
+종료:
+  디버그 창에서 'q' 키 또는 터미널 Ctrl+C
+"""
+import argparse
+import math
+import signal
+import time
+import traceback
+import cv2
+import numpy as np
+
+import race_drive as rd
+
+SHOW_WINDOWS = False                # 카메라 디버깅 창 OFF (최고 FPS 확보)
+SHOW_MASK_WINDOW = False            # Vision & Path 창 하나만 띄움 (FPS 향상)
+AUTO_RECORD_DEBUG = False           # 자동 녹화 OFF (FPS 향상)
+
+
+class SimpleRace:
+    def __init__(self, use_park=True, use_yolo=True, use_mqtt=True, no_motor=False):
+        self.use_park = use_park and not no_motor
+        self.use_yolo = use_yolo
+        self.use_mqtt = use_mqtt and not no_motor
+        self.no_motor = no_motor
+        self.motors = self.distance = self.color = self.eyes = self.windmill = None
+        if not no_motor:
+            from HandsON_BuildHat_API import ColorSensor, DistanceSensor, MotorPair
+            self.motors = MotorPair("E", "F")
+            self.color = ColorSensor("A")
+            if use_park:
+                self.distance = DistanceSensor("B")
+        if use_yolo:
+            self.eyes = rd.Eyes(strict=False)
+            self.eyes.want = "figure"
+        if self.use_mqtt:
+            try:
+                self.windmill = rd.Windmill()
+            except Exception as error:
+                print(f"[주의] MQTT({rd.BROKER}) 연결 안 됨 (마커 감지 시 재시도): {error}", flush=True)
+        self.cap = rd.open_camera()
+        self.tracker = rd.LaneTracker()
+        self.racing_line = rd.RacingLine()
+        self.speed = self.turn = 0.0
+        self.near_weight = rd.NEAR_WEIGHT_STRAIGHT
+        self.near_error = self.far_error = self.steer_error = 0.0
+        self.corner_index = 0
+        self.in_corner = False
+        self.corner_enter_since = self.corner_exit_since = self._first_exit_t0 = None
+        self.exit_align_until = 0.0
+        self.v = self.w = 0.0
+        self.odo = self.rate = 0.0
+        self.previous = self.last_seen = None
+        self.state, self.search_dir, self.last_print = "wait", 0, 0.0
+        self.pillar, self.pillar_time = "WAIT_FIRST" if self.use_park else "OFF", None
+        self.park1_odo = None
+        self.last_cm = -1.0
+        self.start_done = no_motor          # 빨간선 감지 전까지 START_SPEED(20)로 서행
+        self.started = None
+        self.mqtt_done = not self.use_mqtt
+        self.last_marker_box = None
+        self.yolo_done = False
+        self.yolo_hits = 0
+        self.park2_done = False
+        self.park2_hits = 0
+        self.last_yolo_box = None
+        self.last_yolo_kind = ""
+        self.last_yolo_until = 0.0
+        self.last_yolo_dist = None
+        self.last_yolo_conf = 0.0
+        self.debug_writer = None
+        self.debug_video_path = None
+        if AUTO_RECORD_DEBUG:
+            import os
+            rec_dir = os.path.expanduser("~/Desktop")
+            os.makedirs(rec_dir, exist_ok=True)
+            self.debug_video_path = os.path.join(rec_dir, time.strftime("simple_%Y%m%d_%H%M%S.avi"))
+            self.debug_writer = cv2.VideoWriter(
+                self.debug_video_path, cv2.VideoWriter_fourcc(*"MJPG"), 15, (rd.FRAME_WIDTH, rd.FRAME_HEIGHT)
+            )
+            print(f"[녹화 시작] {self.debug_video_path}", flush=True)
+
+    def drive(self, left, right):
+        if self.motors is not None:
+            self.motors.start_tank(int(round(rd.clamp(left, -100, 100))), int(round(rd.clamp(right, -100, 100))))
+
+    def fresh(self):
+        for _ in range(3):
+            self.cap.grab()
+        self.previous = None
+
+    def read_frame(self):
+        ok, frame = self.cap.read()
+        if not ok or frame is None:
+            return None
+        if frame.shape[:2] != (rd.FRAME_HEIGHT, rd.FRAME_WIDTH):
+            frame = cv2.resize(frame, (rd.FRAME_WIDTH, rd.FRAME_HEIGHT), interpolation=cv2.INTER_AREA)
+        return frame
+
+    def check_start_red(self):
+        """빨간선 감지 시 3.15초 정지 후 본 주행 시작 (시간·오도메트리 0 초기화)."""
+        if self.start_done or self.color is None:
+            return False
+        try:
+            col = self.color.get_color()
+        except Exception:
+            col = None
+        if col in rd.START_COLORS:
+            print(f"[출발] 빨간선({col}) 감지: {rd.STOP_SECONDS:.2f}초 정지 후 출발", flush=True)
+            self.motors.stop()
+            self.v = self.w = self.speed = self.turn = 0.0
+            time.sleep(rd.STOP_SECONDS)
+            self.started = time.monotonic()
+            self.odo = 0.0
+            self.start_done = True
+            self.racing_line.reset()
+            self.fresh()
+            print("[출발] 3초 정지 완료 -> 고속 주행 시작!", flush=True)
+            return True
+        return False
+
+    def check_mqtt_aruco(self, frame):
+        """ArUco 마커(TARGET_ID) 감지 시 정지 -> MQTT 비밀번호 통신 -> GO 수신 후 출발 (주차1 실패와 무관하게 독립 동작)."""
+        if self.mqtt_done:
+            self.last_marker_box = None
+            return False
+        box = rd.find_marker(frame)
+        self.last_marker_box = box
+        if box is None:
+            return False
+        width = box[2] - box[0]
+        if width < rd.MARKER_SIZE:
+            return False
+        print(f"\n[MQTT] ArUco 마커 ID={rd.TARGET_ID} 감지 ({width:.0f}px): 정지", flush=True)
+        self.motors.stop()
+        self.v = self.w = self.speed = self.turn = 0.0
+        if self.windmill is None:
+            try:
+                self.windmill = rd.Windmill()
+            except Exception as error:
+                print(f"[MQTT] 브로커({rd.BROKER}) 연결 실패: {error} -> 3초 대기 후 진행", flush=True)
+                time.sleep(3.0)
+                self.mqtt_done = True
+                self.fresh()
+                return True
+        self.windmill.pass_gate()
+        self.mqtt_done = True
+        self.last_marker_box = None
+        self.fresh()
+        return True
+
+    def check_yolo(self, frame):
+        """백그라운드 YOLO 감지: 주차1 전엔 figure(3초 정지), 주차1+MQTT 완료 후엔 park(주차2 좌측 진입)."""
+        if self.eyes is None:
+            return False
+
+        # 1) 주차2 감지: MQTT 완료 또는 주차1 후 10W 이상 주행(출차 직후 카펫 오감지 차단)
+        after_park1 = (self.pillar == "DONE" and self.park1_odo is not None and (self.odo - self.park1_odo) >= 10.0)
+        park2_ready = (self.use_mqtt and self.mqtt_done) or after_park1 or (self.pillar == "DONE" and self.park1_odo is None)
+        if park2_ready and not self.park2_done:
+            self.eyes.want = "park"
+            self.eyes.post(frame, self.odo)
+            seen = self.eyes.poll()
+            if seen is not None:
+                box = seen[1]
+                near_c = abs(self.tracker.path[2])
+                on_straight = near_c < 0.70
+                if box is not None:
+                    d_est = rd.ground_distance(self.tracker, box)
+                    print(f"[park 후보] dist={d_est:.2f}W conf={self.eyes.sure:.2f} near={near_c:.2f}", flush=True)
+                if box is not None and on_straight and self.eyes.sure >= 0.65:
+                    self.last_yolo_box = box
+                    self.last_yolo_kind = rd.PARK_LABEL
+                    self.last_yolo_until = time.monotonic() + 0.35
+                    self.last_yolo_dist = d_est
+                    self.last_yolo_conf = self.eyes.sure
+                    if self.last_yolo_dist <= 2.5:
+                        self.park2_hits += 1
+                    else:
+                        self.park2_hits = 0
+                elif time.monotonic() > self.last_yolo_until:
+                    self.last_yolo_box = None
+                    self.last_yolo_dist = None
+                    self.park2_hits = 0
+            if not self.no_motor and (self.park2_hits >= 2 or (self.park2_hits >= 1 and self.last_yolo_conf >= 0.80)):
+                print(f"[주차2] {rd.PARK_LABEL} 감지 ({self.last_yolo_dist:.2f}W, conf={self.last_yolo_conf:.2f}): 주차2 진입 시작", flush=True)
+                self.park_left()
+                self.park2_done = True
+                return True
+            return False
+
+        # 2) 주차1 전: figure(인형) 감지 -> 3초 정지 (신뢰도>=0.72 + 차로 안쪽 |lat|<=0.45W로 기둥 오감지 차단)
+        if not self.yolo_done or self.no_motor:
+            self.eyes.want = "figure"
+            self.eyes.post(frame, self.odo)
+            seen = self.eyes.poll()
+            if seen is not None:
+                box = seen[1]
+                if box is not None and self.eyes.sure >= 0.72 and abs(rd.ground_lateral(self.tracker, box)) <= 0.45:
+                    self.last_yolo_box = box
+                    self.last_yolo_kind = rd.FIGURE_LABEL
+                    self.last_yolo_until = time.monotonic() + 0.35
+                    self.last_yolo_dist = rd.ground_distance(self.tracker, box)
+                    self.last_yolo_conf = self.eyes.sure
+                    if self.last_yolo_dist <= rd.FIGURE_STOP_W:
+                        self.yolo_hits += 1
+                    else:
+                        self.yolo_hits = 0
+                else:
+                    if time.monotonic() > self.last_yolo_until:
+                        self.last_yolo_box = None
+                    self.last_yolo_dist = None
+                    self.yolo_hits = 0
+            if not self.no_motor and not self.yolo_done and self.yolo_hits >= 2:
+                print(f"[YOLO] {rd.FIGURE_LABEL} 감지 ({self.last_yolo_dist:.2f}W, conf={self.last_yolo_conf:.2f}): {rd.STOP_SECONDS:.1f}초 정지", flush=True)
+                self.motors.stop()
+                self.v = self.w = self.speed = self.turn = 0.0
+                time.sleep(rd.STOP_SECONDS)
+                self.yolo_done = True
+                self.yolo_hits = 0
+                self.last_yolo_box = None
+                self.last_yolo_dist = None
+                self.eyes.want = None
+                self.fresh()
+                print("[YOLO] 정지 완료 -> 주행 재개", flush=True)
+                return True
+        return False
+
+    def second_pillar(self, now):
+        if self.distance is None or self.pillar in ("DONE", "OFF") or self.odo < 8.0:
+            return False
+        try:
+            cm = float(self.distance.get_distance_cm())
+        except Exception:
+            cm = -1.0
+        self.last_cm = cm
+        near = 0 < cm < rd.PILLAR_NEAR_CM
+        if self.pillar == "WAIT_FIRST" and near:
+            self.pillar, self.pillar_time = "PASS_FIRST", None
+            self.speed = min(self.speed, float(rd.PARK_DETECT_SPEED))
+            print(f"[주차1] 첫 번째 기둥 감지 ({cm:.1f}cm) -> 속도 {rd.PARK_DETECT_SPEED} 감속", flush=True)
+        elif self.pillar == "PASS_FIRST":
+            if near:
+                self.pillar_time = None
+            elif self.pillar_time is None:
+                self.pillar_time = now
+            elif now - self.pillar_time >= rd.PILLAR_CLEAR_SECONDS:
+                self.pillar = "WAIT_SECOND"
+                print("[주차1] 첫 기둥 통과 -> 두 번째 기둥 대기", flush=True)
+        elif self.pillar == "WAIT_SECOND":
+            if near:
+                print(f"[주차1] 두 번째 기둥 감지 ({cm:.1f}cm): 주차 시작", flush=True)
+                return True
+            if self.pillar_time is not None and now - self.pillar_time > rd.PILLAR_PAIR_SECONDS:
+                self.pillar, self.pillar_time = "WAIT_FIRST", None
+                print("[주차1] 두 번째 기둥 타임아웃 -> 첫 기둥부터 다시 대기", flush=True)
+        return False
+
+    def move(self, degrees, left, right):
+        self.motors.move_tank(int(round(degrees)), left, right)
+        time.sleep(rd.PARK_STEP_SECONDS)
+
+    def park_right(self):
+        go, spin = rd.PARK_DRIVE_POWER, rd.PARK_TURN_POWER
+        self.motors.stop()
+        time.sleep(rd.PARK_STEP_SECONDS)
+        self.move(rd.PARK_PREBACK_DEG, -go, -go)
+        self.move(rd.PARK_TURN90_DEG, -spin, spin)
+        self.move(rd.PARK_IN_DEG, -go, -go)
+        self.move(-rd.PARK_ALIGN_DEG, -spin, spin)
+        self.motors.stop()
+        print("주차1: 3초 대기", flush=True)
+        time.sleep(rd.PARK_WAIT_SECONDS)
+        self.move(rd.PARK_EXIT_TURN_DEG, -spin, spin)
+        self.move(rd.PARK_OUT_DEG, go, go)
+        self.move(-rd.PARK_EXIT_TURN_DEG, -spin, spin)
+        self.motors.stop()
+        self.v = self.w = self.speed = self.turn = 0.0
+        self.near_weight = rd.NEAR_WEIGHT_STRAIGHT
+        self.in_corner = False
+        self.corner_enter_since = self.corner_exit_since = self._first_exit_t0 = None
+        self.exit_align_until = time.monotonic() + rd.EXIT_ALIGN_SECONDS
+        self.tracker, self.last_seen = rd.LaneTracker(), None
+        self.pillar = "DONE"
+        self.park1_odo = self.odo
+        self.racing_line.reset()
+        self.fresh()
+        print(f"출차 완료: {rd.EXIT_ALIGN_SECONDS:.1f}초 저속({rd.EXIT_ALIGN_SPEED}) 중앙 정렬 후 가속 (park 표지판 대기)", flush=True)
+
+    def park_left(self):
+        """1차 주차(park_right) 좌우 미러 후진 주차: 정지 -> 우회전90 -> 후진진입 -> 좌회전90 정렬 -> 종료."""
+        go, spin = rd.PARK_DRIVE_POWER, rd.PARK_TURN_POWER
+        self.motors.stop()
+        time.sleep(rd.PARK_STEP_SECONDS)
+        if rd.PARK2_PRE_DEG > 0:
+            self.move(rd.PARK2_PRE_DEG, go, go)
+        elif rd.PARK2_PRE_DEG < 0:
+            self.move(-rd.PARK2_PRE_DEG, -go, -go)
+        self.move(rd.PARK2_TURN90_DEG, spin, -spin)     # 우회전 90도 (엉덩이가 왼쪽 [P] 칸 향함)
+        self.move(rd.PARK2_IN_DEG, -go, -go)            # 왼쪽 [P] 칸으로 후진 진입
+        self.move(rd.PARK2_TURN90_DEG, -spin, spin)     # 좌회전 90도 ([P] 칸 안 평행 정렬)
+        self.motors.stop()
+        self.v = self.w = self.speed = self.turn = 0.0
+        print("[주차2] 좌측 후진 주차 완료 -> 주행 종료", flush=True)
+
+    def _current_profile(self):
+        if self.pillar != "DONE":
+            return rd.PRE_PARK_PROFILE
+        return rd.CORNER_PROFILES[min(self.corner_index, len(rd.CORNER_PROFILES) - 1)]
+
+    def _update_corner_counter(self, near_c, bend, now, pillar_zone):
+        if pillar_zone:
+            self.in_corner = False
+            self.corner_enter_since = self.corner_exit_since = None
+            return
+        if not self.in_corner:
+            if near_c >= rd.CORNER_ENTER_BEND or bend >= rd.CORNER_ENTER_BEND:
+                if self.corner_enter_since is None:
+                    self.corner_enter_since = now
+                elif now - self.corner_enter_since >= rd.CORNER_ENTER_SECONDS:
+                    self.in_corner = True
+                    self.corner_enter_since = self.corner_exit_since = None
+            else:
+                self.corner_enter_since = None
+        else:
+            if bend <= rd.CORNER_EXIT_BEND:
+                if self.corner_exit_since is None:
+                    self.corner_exit_since = now
+                elif now - self.corner_exit_since >= rd.CORNER_EXIT_SECONDS:
+                    self.in_corner = False
+                    self.corner_enter_since = self.corner_exit_since = None
+                    self.exit_align_until = now + rd.EXIT_ALIGN_SECONDS
+                    if self.pillar == "DONE":
+                        self.corner_index += 1
+            else:
+                self.corner_exit_since = None
+
+    def _first_corner_speed(self, target, near_c, far_c, before_park, now):
+        if not before_park:
+            self._first_exit_t0 = None
+            return target
+        entering = (not self.in_corner) or (far_c > near_c)
+        if entering and self._first_exit_t0 is None:
+            return max(target, float(rd.FIRST_ENTRY_MIN_SPEED))
+        if self._first_exit_t0 is None:
+            self._first_exit_t0 = now
+        held = now - self._first_exit_t0
+        centered = (abs(self.near_error) <= 10.0 and abs(self.tracker.path[1]) <= 0.10)
+        if self.in_corner or (held < rd.FIRST_EXIT_HOLD_S and not centered):
+            return min(target, float(rd.FIRST_EXIT_SPEED))
+        self._first_exit_t0 = None
+        return target
+
+    def _wheels(self):
+        """V3: 좌우 속도 비율을 유지하며 출력 상한(100)과 하한(INNER_WHEEL_MIN) 적용."""
+        self.turn = rd.clamp(self.turn, -self.speed, self.speed)
+        scale = min(1.0, 100.0 / max(1.0, self.speed + abs(self.turn)))
+        self.speed *= scale
+        self.turn *= scale
+        left = int(round(rd.clamp(self.speed + self.turn + rd.LEFT_TRIM, rd.INNER_WHEEL_MIN, 100.0)))
+        right = int(round(rd.clamp(self.speed - self.turn + rd.RIGHT_TRIM, rd.INNER_WHEEL_MIN, 100.0)))
+        return left, right
+
+    def follow(self, dt, limit, found, now=None):
+        """V3 개선 통합: targets() + 속도비례 차동 조향 + 곡률 FF + 품질(Q) 연동 감속 + 구간 프로필."""
+        if now is None:
+            now = time.monotonic()
+        step_dt = rd.clamp(dt if dt > 0 else 1.0 / 30.0, 0.005, 0.12)
+        tr = self.tracker
+        pillar_zone = self.pillar in ("PASS_FIRST", "WAIT_SECOND")
+        pre_pillar = (self.pillar == "WAIT_FIRST")
+        before_park = pre_pillar
+        straight_spd, min_spd, full_bend = self._current_profile()
+        top_spd = max(0.0, min(float(limit), float(straight_spd),
+                               float(rd.PARK_DETECT_SPEED) if pillar_zone else 100.0))
+        low_spd = min(top_spd, float(min_spd))
+
+        if not found:
+            self.speed = max(0.0, min(top_spd, self.speed - rd.SPEED_DOWN_PER_S * step_dt))
+            self.turn = rd.clamp(self.turn * max(0.0, 1.0 - 4.0 * step_dt), -self.speed, self.speed)
+            return self._wheels()
+
+        near_s, far_s = tr.path[2], tr.path[3]
+        near_c, far_c = abs(near_s), abs(far_s)
+        line_off = self.racing_line.step(step_dt, near_s, far_s, self.w, self.pillar)
+        (near_x, far_x), far_ok = tr.targets(side=line_off)
+        cx = rd.FRAME_WIDTH / 2 + rd.CAMERA_YAW_PX
+        self.near_error = rd.clamp(near_x - cx, -rd.FRAME_WIDTH / 2, rd.FRAME_WIDTH / 2)
+        self.far_error = rd.clamp(far_x - cx, -rd.FRAME_WIDTH / 2, rd.FRAME_WIDTH / 2)
+        self._update_corner_counter(near_c, tr.bend(), now, pillar_zone)
+
+        blend_bend = max(near_c, rd.NEAR_BLEND_FAR_WEIGHT * far_c)
+        t = rd.clamp((blend_bend - rd.NEAR_BLEND_BEND_LO) / (rd.NEAR_BLEND_BEND_HI - rd.NEAR_BLEND_BEND_LO), 0.0, 1.0)
+        t = t * t * (3.0 - 2.0 * t)
+        w_target = rd.NEAR_WEIGHT_STRAIGHT + t * (rd.NEAR_WEIGHT_CURVE - rd.NEAR_WEIGHT_STRAIGHT)
+        exit_align = (now < self.exit_align_until)
+        aligning = pillar_zone or exit_align or (pre_pillar and tr.bend() < 0.45)
+        s_or_sharp = ((far_c > near_c + 0.40) or (near_s * far_s < -0.15 and far_c >= 0.45)) and (self.near_error * self.far_error <= 0 or abs(self.far_error) < 200)
+        if s_or_sharp and far_ok and not pillar_zone:
+            w_target = min(w_target, 0.40)
+        elif aligning:
+            w_target = max(w_target, rd.NEAR_WEIGHT_PILLAR)
+        if tr.quality < 0.45:
+            w_target = max(w_target, 0.80)
+        self.near_weight += rd.clamp(w_target - self.near_weight,
+                                     -rd.NEAR_WEIGHT_SLEW_PER_S * step_dt, rd.NEAR_WEIGHT_SLEW_PER_S * step_dt)
+        w = rd.clamp(self.near_weight, 0.0, 1.0)
+        self.steer_error = e = w * self.near_error + (1.0 - w) * self.far_error
+        if aligning:
+            off, hd = tr.path[0], tr.path[1]
+            axle_off = off - rd.AXLE_BEHIND * np.sin(hd)
+            self.steer_error = e = e + rd.LAT_GAIN_PX * axle_off
+        elif self.pillar == "DONE" and tr.quality >= 0.50:
+            self.steer_error = e = e + rd.CENTER_KEEP_GAIN_PX * rd.clamp(tr.path[0], -0.35, 0.35)
+
+        # V3: 데드밴드 + 속도 비례 차동 조향 + 근/원 혼합 곡률 선행 보상(FEED)
+        deadband = 2.0 if aligning else rd.STEER_DEADBAND_PX
+        err_eff = math.copysign(max(abs(e) - deadband, 0.0), e)
+        curve_ff = 0.5 * near_s + 0.5 * far_s
+        ff = rd.FEED * rd.WHEEL_HALF * curve_ff * tr.quality
+        if aligning or (err_eff * curve_ff < 0 and abs(err_eff) > 20.0):
+            ff *= 0.20
+        ratio = rd.clamp(rd.KP * err_eff / 55.0 + ff, -0.90, 0.90)
+        if abs(ratio) > 0.035:
+            self.search_dir = 1 if ratio > 0 else -1
+
+        # 속도: 곡률/먼오차 + 품질(Q) 연동 감속 + 구간별 상한
+        pred_bend = max(near_c, rd.FAR_BEND_WEIGHT * far_c)
+        bend_slow = rd.clamp((pred_bend - rd.SLOW_BEND) / max(full_bend - rd.SLOW_BEND, 1e-3), 0.0, 1.0)
+        far_slow = rd.clamp((abs(self.far_error) - rd.FAR_ERR_SLOW_PX)
+                            / max(1.0, rd.FAR_ERR_FULL_SLOW_PX - rd.FAR_ERR_SLOW_PX), 0.0, 1.0)
+        slow = max(bend_slow, far_slow)
+        desired = top_spd - slow * (top_spd - low_spd)
+        if tr.quality < rd.QUALITY_SLOW_CUTOFF or not far_ok:
+            desired = min(desired, low_spd, top_spd * 0.78)
+        if tr.quality < 0.32:
+            desired = min(desired, 30.0)
+        if exit_align:
+            desired = min(desired, float(rd.EXIT_ALIGN_SPEED))
+        elif before_park and top_spd >= rd.FIRST_ENTRY_MIN_SPEED:
+            desired = min(top_spd, self._first_corner_speed(desired, near_c, far_c, before_park, now))
+        elif self.in_corner:
+            desired = min(desired, low_spd + rd.CORNER_EXIT_MARGIN)
+
+        self.speed = min(top_spd, self.speed + rd.clamp(desired - self.speed,
+                                                        -rd.SPEED_DOWN_PER_S * step_dt, rd.SPEED_UP_PER_S * step_dt))
+        target_turn = rd.clamp(self.speed * ratio, -rd.TURN_MAX, rd.TURN_MAX)
+        self.turn += rd.clamp(target_turn - self.turn, -rd.TURN_SLEW_PER_S * step_dt, rd.TURN_SLEW_PER_S * step_dt)
+        return self._wheels()
+
+    def search(self, lost):
+        self.speed = self.turn = 0.0
+        self.near_error = self.far_error = self.steer_error = 0.0
+        self.near_weight = rd.NEAR_WEIGHT_STRAIGHT
+        self.tracker.reset()
+        if self.last_seen is None or lost > rd.LOST_SEARCH:
+            self.state = "stop"
+            return 0, 0
+        self.state = "search"
+        first = self.search_dir or 1
+        direction = first if lost < rd.LOST_HOLD + 0.45 else -first
+        return (int(round(rd.SEARCH_FORWARD + direction * rd.SEARCH_TURN)),
+                int(round(rd.SEARCH_FORWARD - direction * rd.SEARCH_TURN)))
+
+    def draw_debug(self, frame, found, left, right):
+        view = rd.draw(self.tracker, frame, found)
+        cx = int(round(rd.FRAME_WIDTH / 2 + rd.CAMERA_YAW_PX))
+        cv2.circle(view, (cx, rd.STEER_ROW_NEAR), 4, (255, 255, 255), -1)
+        cv2.circle(view, (cx, rd.STEER_ROW_FAR), 4, (255, 255, 255), -1)
+        if found or self.tracker.tracking:
+            blend_row = int(round(self.near_weight * rd.STEER_ROW_NEAR + (1.0 - self.near_weight) * rd.STEER_ROW_FAR))
+            blend_x = int(rd.clamp(cx + self.steer_error, 0, rd.FRAME_WIDTH - 1))
+            cv2.circle(view, (blend_x, blend_row), 6, (0, 255, 255), -1)
+
+        if self.last_marker_box is not None:
+            x1, y1, x2, y2 = (int(v) for v in self.last_marker_box)
+            cv2.rectangle(view, (x1, y1), (x2, y2), (0, 255, 255), 2)
+            cv2.putText(view, f"ARUCO {rd.TARGET_ID} ({x2-x1}px)",
+                        (x1, max(y1 - 6, 15)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
+
+        if self.last_yolo_box is not None:
+            x1, y1, x2, y2 = (int(v) for v in self.last_yolo_box)
+            d_txt = f"{self.last_yolo_dist:.1f}W" if self.last_yolo_dist is not None else ""
+            lbl = self.last_yolo_kind or rd.FIGURE_LABEL
+            cv2.rectangle(view, (x1, y1), (x2, y2), (255, 0, 255), 2)
+            cv2.putText(view, f"{lbl} {self.last_yolo_conf:.2f} {d_txt}",
+                        (x1, max(y1 - 6, 15)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 0, 255), 2)
+
+        offset, heading, near_c, far_c = self.tracker.path
+        mode = "NO-MOTOR" if self.no_motor else ("START" if not self.start_done else "DRIVE")
+        y_st = "DONE" if self.yolo_done else ("ON" if self.eyes is not None else "OFF")
+        lines = (
+            f"[{mode}] {self.state}[{self.tracker.sides}] FPS={self.rate:.1f} L/R={left}/{right} yolo={y_st}",
+            f"offset={offset:+.2f}W head={np.degrees(heading):+.0f}deg curve={near_c:+.2f}/{far_c:+.2f}",
+            f"near={self.near_error:+.0f}px far={self.far_error:+.0f}px err={self.steer_error:+.0f}px wN={self.near_weight:.2f}",
+            f"spd={self.speed:.0f} turn={self.turn:+.1f} odo={self.odo:.1f}W pillar={self.pillar}({self.last_cm:.0f}cm)",
+        )
+        for i, text in enumerate(lines):
+            cv2.putText(view, text, (10, 24 + 22 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.54, (0, 255, 0), 2)
+
+        mask_vis = self.tracker.draw_mask()
+        cv2.putText(mask_vis, "white=used  blue=outside", (10, 22),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
+        mask_vis = cv2.resize(mask_vis, (480, 360), interpolation=cv2.INTER_NEAREST)
+        return view, mask_vis
+
+    def run(self):
+        print(f"간소화 주행 시작 (직선={rd.STRAIGHT_SPEED}, 코너={rd.CORNER_SPEED}, 주차={self.use_park}, YOLO={self.use_yolo}, 모터={not self.no_motor}). 'q' 또는 Ctrl+C = 정지", flush=True)
+        while True:
+            frame = self.read_frame()
+            if frame is None:
+                if self.motors is not None:
+                    self.motors.stop()
+                time.sleep(0.05)
+                continue
+            now = time.monotonic()
+            if not self.start_done:
+                if self.check_start_red():
+                    continue
+            else:
+                if self.check_mqtt_aruco(frame):
+                    continue
+                if self.check_yolo(frame):
+                    if self.park2_done:
+                        if self.started is not None:
+                            print(f"완주! {time.monotonic() - self.started:.2f}초", flush=True)
+                        break
+                    continue
+                if self.second_pillar(now):
+                    self.park_right()
+                    continue
+
+            dt = 0.0 if self.previous is None else rd.clamp(now - self.previous, 0.0, 0.2)
+            self.previous = now
+            if dt > 0:
+                self.rate = (1 / dt) if self.rate == 0 else (self.rate + 0.1 * (1 / dt - self.rate))
+            if not self.no_motor:
+                self.odo += self.v * dt
+
+            ex_boxes = [self.last_yolo_box] if (self.last_yolo_box is not None and now <= self.last_yolo_until) else None
+            found = self.tracker.update(frame, exclude_boxes=ex_boxes)
+            if found:
+                self.last_seen = now
+            lost = 0.0 if found else 99.0 if self.last_seen is None else now - self.last_seen
+            if not self.start_done:
+                limit = rd.START_SPEED
+            elif now < self.exit_align_until:
+                limit = rd.EXIT_ALIGN_SPEED
+            elif (not self.yolo_done and self.last_yolo_box is not None and now <= self.last_yolo_until
+                  and self.last_yolo_dist is not None and self.last_yolo_dist <= rd.FIGURE_STOP_W + 0.5):
+                limit = rd.SEEN_SPEED
+            elif ((self.pillar == "DONE" or (self.use_mqtt and self.mqtt_done) or self.odo >= 14.0)
+                  and not self.park2_done and self.last_yolo_box is not None
+                  and now <= self.last_yolo_until and self.last_yolo_kind == rd.PARK_LABEL
+                  and self.last_yolo_dist is not None and self.last_yolo_dist <= 3.5):
+                limit = rd.PARK2_SPEED
+            elif self.pillar in ("PASS_FIRST", "WAIT_SECOND"):
+                limit = rd.PARK_DETECT_SPEED
+            else:
+                limit = rd.STRAIGHT_SPEED
+            if lost > rd.LOST_HOLD:
+                left, right = self.search(lost)
+            else:
+                self.state = "track" if found else "hold"
+                left, right = self.follow(dt, limit, found, now)
+            self.drive(left, right)
+            if not self.no_motor:
+                k = 1 - np.exp(-max(dt, 0.03) / rd.MOTOR_LAG)
+                self.v += k * ((left + right) / 200 * rd.VMAX - self.v)
+                self.w += k * ((left - right) / 200 * rd.VMAX / rd.WHEEL_HALF - self.w)
+
+            if now - self.last_print > 0.5:
+                offset, heading, near_c, far_c = self.tracker.path
+                print(f"{self.state:6s}[{self.tracker.sides}] 옆 {offset:+.2f}W 방향 {np.degrees(heading):+.0f}도 "
+                      f"곡률 {near_c:+.2f}/{far_c:+.2f} L/R={left}/{right} 거리 {self.odo:.1f}W {self.rate:.0f}FPS", flush=True)
+                self.last_print = now
+
+            if SHOW_WINDOWS or self.debug_writer is not None:
+                view, mask_vis = self.draw_debug(frame, found, left, right)
+                if self.debug_writer is not None:
+                    self.debug_writer.write(view)
+                if SHOW_WINDOWS:
+                    try:
+                        cv2.imshow("Simple Race - Vision & Path", view)
+                        if SHOW_MASK_WINDOW:
+                            cv2.imshow("Simple Race - Yellow Mask", mask_vis)
+                        if cv2.waitKey(1) & 0xFF == ord("q"):
+                            break
+                    except cv2.error:
+                        pass
+
+    def close(self):
+        try:
+            if self.motors is not None:
+                self.motors.stop()
+        finally:
+            if self.windmill is not None:
+                try:
+                    self.windmill.client.loop_stop()
+                except Exception:
+                    pass
+            self.cap.release()
+            if self.debug_writer is not None:
+                self.debug_writer.release()
+                print(f"[녹화 저장 완료] {self.debug_video_path}", flush=True)
+            if SHOW_WINDOWS:
+                try:
+                    cv2.destroyAllWindows()
+                except cv2.error:
+                    pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--speed", nargs=2, type=int, metavar=("직선", "코너"), help="직선/코너 속도")
+    parser.add_argument("--no-park", action="store_true", help="주차 없이 순수 차선 주행만")
+    parser.add_argument("--no-yolo", action="store_true", help="YOLO 표지판 감지 끄기")
+    parser.add_argument("--no-mqtt", action="store_true", help="ArUco + MQTT 풍차 통신 끄기")
+    parser.add_argument("--no-motor", action="store_true", help="모터 끄고 카메라/마스크/경로/YOLO 디버깅만")
+    args = parser.parse_args()
+    if args.speed:
+        rd.STRAIGHT_SPEED, rd.CORNER_SPEED = args.speed
+        rd.PRE_PARK_PROFILE = (rd.STRAIGHT_SPEED, rd.CORNER_SPEED, rd.PRE_PARK_PROFILE[2])
+        rd.CORNER_PROFILES = [(rd.STRAIGHT_SPEED, rd.CORNER_SPEED, p[2]) for p in rd.CORNER_PROFILES]
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), signal.default_int_handler)
+    app = None
+    try:
+        app = SimpleRace(use_park=not args.no_park, use_yolo=not args.no_yolo,
+                         use_mqtt=not args.no_mqtt, no_motor=args.no_motor)
+        app.run()
+    except KeyboardInterrupt:
+        print("정지", flush=True)
+    except Exception as error:
+        print(f"[오류] {error}", flush=True)
+        traceback.print_exc()
+    finally:
+        if app is not None:
+            app.close()
+
+
+if __name__ == "__main__":
+    main()

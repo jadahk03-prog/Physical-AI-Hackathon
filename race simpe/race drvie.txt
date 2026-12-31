@@ -1,0 +1,1389 @@
+#!/usr/bin/env python3
+"""대회용 자율주행: 빨간 선 출발 -> AI 감지 -> 주차1 -> S코스 -> MQTT -> 주차2(끝)
+(vision_parking_drive.py의 HSV+Lab 노란선 검출, 2-원호 경로 추적 모델, 듀얼 룩어헤드 차동 조향 통합)
+
+  python3 race_drive.py --check             먼저 점검 (모터는 안 움직인다. 차선, 학습 파일, 마커, 센서, 풍차)
+  python3 race_drive.py                     대회 주행 (Ctrl+C = 정지)
+  python3 race_drive.py --record run.avi    주행하면서 영상과 CSV 기록
+  python3 race_drive.py --from PARK1        그 미션부터 연습. 바로 앞 미션 자리에 세우고 시작 (AI, PARK1, MQTT, PARK2)
+  python3 race_drive.py --speed 80 50       직선/코너 속도를 바꿔 실행
+  python3 race_drive.py --calibrate         카메라 각도를 바꿨을 때만 (직선 차로 가운데에 똑바로 세워 둔다)
+  python3 race_drive.py --replay run.avi    모터 없이 차선 인식만 확인 (run_result.avi로 저장)
+"""
+import argparse
+import csv
+import math
+import os
+import queue
+import signal
+import sys
+import threading
+import time
+import traceback
+import cv2
+import numpy as np
+
+os.environ.setdefault("OMP_NUM_THREADS", "3")       # 학습 모델이 CPU를 다 쓰지 않게 하나는 차선 주행용으로 남긴다
+
+# ================================================================ 대회 당일에 확인할 값
+BROKER = "192.168.0.48"             # 브로커 IP
+PORT = 1883
+WINDMILL = "wind-01"                # 우리 경기장 풍차 이름
+ROBOT = "raspi-13"                  # 우리 로봇 번호
+TEAM = "team13"                     # 팀 번호 13
+TARGET_ID = 1                       # 멈출 ArUco 마커 번호 (DICT_4X4_50)
+# 학습 파일. 인형과 주차판이 한 파일이면 둘 다 같은 이름을, 따로면 각각 적는다. NCNN 폴더도 된다.
+FIGURE_MODEL, PARK_MODEL = "best_ncnn_model", "best_ncnn_model"
+FIGURE_LABEL, PARK_LABEL = "figure", "park"     # 파일 안의 이름과 똑같이 (--check가 보여 준다)
+
+STRAIGHT_SPEED, CORNER_SPEED = 60, 40           # 직선 / 코너 속도 (모터 출력)
+START_COLORS = ("red",)             # 선 한가운데가 노란색이라 센서가 빨강을 못 보면 ("red", "yellow")로 (--check로 확인)
+START_SPEED = 20                    # 빨간 선을 찾아갈 때 (시간을 재기 전이라 천천히)
+AI_SPEED = 40                       # 인형을 찾는 구간
+AI_CORNER_SPEED = 28                # 코너까지 인형이 안 보였을 때 (코너 뒤에 있을 수 있다)
+PARK2_SPEED = 35                    # PARK 표지판을 찾는 마지막 직선
+
+# ================================================================ 카메라 (raspi-13 실측 보정값, 단위 W = 차로 폭)
+CAMERA_INDEX, FRAME_WIDTH, FRAME_HEIGHT = 0, 640, 480
+CAMERA_EXPOSURE = None              # None = 자동. 사진이 번지면 80(=8ms)처럼 줄인다 (어두워지면 --check로 다시 확인)
+ROI_TOP, ROI_BOTTOM = 80, FRAME_HEIGHT
+ROI_LEFT, ROI_RIGHT = 0, FRAME_WIDTH
+FOCAL_PX = 700.0                    # raspi-13 카메라 렌즈 보정값
+CAMERA_PITCH_DEG = 42.5             # raspi-13 수평에서 아래로 숙인 각도
+LANE_WIDTH_PER_HEIGHT = 0.673       # raspi-13 차로 폭 / 카메라 높이
+CAMERA_YAW_PX = 0.0                 # 카메라 요 보정 롤백 (기준 320px)
+CAMERA_AHEAD = 0.36                 # 바퀴 축에서 카메라까지 앞으로 떨어진 거리
+CHASSIS_MASK_Y, CHASSIS_MASK_X = 305, (180, 500)    # 하단 로봇 차체 + 양쪽 금색 스탠드오프 제외
+
+# ================================================================ 노란 선 (vision_parking_drive.py HSV+Lab 검출)
+YELLOW_HUE = (14, 45)
+YELLOW_NORMAL_SV = (55, 119)        # 보통 밝기의 선: 채도, 명도 하한 (카펫 반사광 차단 강화)
+YELLOW_LAB_B_MIN = 147              # 빛에 하얗게 뜬 노란선용 Lab b 하한 (카펫 오검출 차단)
+YELLOW_PALE_V_MIN = 119             # 하얗게 뜬 선 최소 밝기
+YELLOW_PALE_HUE = (14, 45)          # 하얗게 뜬 선 색조 범위
+MAX_LINE_THICKNESS_W = 0.18         # 차선 폭 대비 이보다 두꺼운 노란 덩어리(나무 등)는 제거
+
+# ================================================================ 경로 추적 모델 (2-원호, 단위 W)
+FIT_GATE = 0.16                     # 예상 선 위치에서 이만큼 안에 있는 점만 사용
+MIN_FIT_POINTS = 12                 # 처음 찾을 때 필요한 점 수
+MIN_TRACK_POINTS = 5                # 추적 중에는 구석에 남은 짧은 선도 사용
+FULL_FIT_SPAN = 0.80                # 보이는 선이 이보다 짧으면 방향/곡률은 직전 값을 믿는다
+LANE_WIDTH_LIMITS = (0.80, 1.20)    # 주행 중 학습하는 차선 폭의 허용 범위
+LANE_WIDTH_LEARN = 0.10             # 양쪽 선이 보일 때 폭 갱신 비중
+MAX_CURVATURE = 1.6                 # 1/W
+PATH_SPLIT = 0.45                   # 가까운 원호 길이 (W) - 다음 코너 조기 포착
+CURVE_PAIR_WEIGHT = 0.15            # 두 곡률을 비슷하게 두려는 힘 (S자 반전 허용)
+MAX_OFFSET_STEP = 0.30              # 한 프레임 허용 중심 이동
+MAX_HEADING_STEP = 0.45             # rad
+PATH_SMOOTHING = 0.78               # 새 측정값 비중 (경로 전환 지연 최소화)
+RECHECK_FRAMES = 15                 # 유실 후 좌우 바뀜 검사 프레임 수
+VIEW_AHEAD = 2.6                    # 이보다 먼 바닥(트랙 반대편 등)은 보지 않는다
+CORRIDOR_MARGIN = 0.32              # 추적 중 급커브 차로 인정 폭
+CENTER_NOISE_HALF_W = 0.22          # 추적 중 차선 사이 중앙(±0.22W) 바닥 노이즈 제거
+COLD_HALF_WIDTH = 0.85              # 처음 찾을 때 정면 좌우 범위
+COLD_AHEAD = 1.3                    # 처음 찾을 때 보는 앞쪽 거리
+
+# ================================================================ 듀얼 룩어헤드 차동 조향 & 속도 제어
+STEER_ROW_NEAR = 275                # 가까운 기준: 코너 진입/차선 중앙 유지
+STEER_ROW_FAR = 195                 # 먼 기준: 원거리 커브 안정 감지 (far_ok 끊김 방지)
+NEAR_WEIGHT_STRAIGHT = 0.30         # 직선: 먼 쪽 비중 70%
+NEAR_WEIGHT_CURVE = 0.65            # 커브: 가까운 쪽 65% + 먼 쪽 35% (반전 코너 선행 진입)
+NEAR_WEIGHT_PILLAR = 0.75           # 주차1 기둥 통과 중 가까운 쪽 최소 비중
+NEAR_BLEND_BEND_LO = 0.20           # 이 곡률부터 가까운 쪽 비중 증가 시작
+NEAR_BLEND_BEND_HI = 0.80           # 이 곡률에서 가까운 쪽 비중 최대
+NEAR_BLEND_FAR_WEIGHT = 0.60        # 혼합 판단에 먼 곡률 반영 비율
+NEAR_WEIGHT_SLEW_PER_S = 2.0        # 혼합비 변화율 제한 (부드러운 코너 전환)
+
+FAR_ERR_SLOW_PX = 75.0              # 먼 기준 오차 조기 감속 시작
+FAR_ERR_FULL_SLOW_PX = 200.0        # 이 오차에서 최대 감속
+SLOW_BEND = 0.30                    # 곡률(1/W)이 이보다 작으면 직선 속도
+FULL_SLOW_BEND = 0.85               # 이 곡률에서 코너 최저 속도
+FAR_BEND_WEIGHT = 1.15              # 먼 곡률 가중치 (커브 진입 전 조기 감속)
+STEER_SLOWDOWN_RATIO = 0.28         # 조향 급변 시 일시 감속 비율
+
+KP = 0.19                           # 기본 조향 민감도 (90도 코너 바깥 이탈 방지 + TURN_MAX=32 스핀 차단)
+STEER_DEADBAND_PX = 10.0            # 직선 미세 흔들림 억제 소프트 데드밴드 (px)
+TURN_MAX = 32.0                     # 조향 출력 상한 (89/7 급스핀 차단)
+TURN_SLEW_PER_S = 220.0             # 조향 변화율 상한 (부드러운 코너링)
+SPEED_UP_PER_S = 220.0              # 가속 변화율 상한 (출력/초)
+SPEED_DOWN_PER_S = 240.0            # 감속 변화율 상한 (출력/초)
+LEFT_TRIM = 0.0
+RIGHT_TRIM = 0.0
+INNER_WHEEL_MIN = 0                 # 커브 시 안쪽 바퀴 불필요한 역회전 방지
+LAT_GAIN_PX = 80.0                  # 바퀴 축 횡오차(W) -> 조향 보정(px)
+CENTER_KEEP_GAIN_PX = 85.0          # 주차1 이후(S코스) 차선 중앙 유지 횡오차 보정(px/W)
+FEED = 0.70                         # V3: 근/원 혼합 곡률 선행 조향 보상 (0이면 끔)
+MIN_SPAN = 0.18                     # V3: 한쪽 선 최소 길이 (W)
+QUALITY_SLOW_CUTOFF = 0.55          # V3: 품질(Q) 이 값 미만 시 감속 (한쪽 선 0.60 출렁임 방지)
+SHOW_WINDOWS = False                # 실시간 디버그 창 OFF (최고 FPS 확보)
+SHOW_MASK_WINDOW = False            # Vision & Path 창 하나만 띄움 (FPS 향상)
+AUTO_RECORD_DEBUG = False           # 자동 녹화 OFF (FPS 향상)
+
+# 구간별 주행 라인 오프셋 (양수=우측, 음수=좌측, 단위 W — 좌우 편향 최소화)
+LINE_RIGHT_1 = 0.008                # 첫 번째 우회전: 미세 우측 (+0.008W)
+LINE_RIGHT_2 = -0.005               # 두 번째 우회전: 거의 중앙 (-0.005W)
+LINE_LEFT_1 = -0.015                # 우회전2 뒤 좌회전: 미세 좌측 (-0.015W)
+LINE_PILLAR = -0.010                # 기둥 구간: 거의 중앙 (-0.010W, 초음파 감지 거리 안정 유지)
+LINE_CHANGE_RATE = 0.32             # 라인 오프셋 변화율 상한 (W/s)
+LINE_OFFSET_LIMIT = 0.095           # 라인 오프셋 최대 범위 (±W)
+FIRST_RIGHT_END_DEG = 75.0          # 첫 번째 우회전 -> 두 번째 우회전 전환 누적 각도 (도)
+
+# 코너 구간별 속도 프로필 & 히스테리시스 (race_simple.py 호환)
+PRE_PARK_PROFILE = (STRAIGHT_SPEED, CORNER_SPEED, 0.80)
+CORNER_PROFILES = [
+    (STRAIGHT_SPEED, CORNER_SPEED, 0.85),
+    (STRAIGHT_SPEED, CORNER_SPEED, 0.92),
+]
+CORNER_ENTER_BEND = 0.60
+CORNER_ENTER_SECONDS = 0.15
+CORNER_EXIT_BEND = 0.25
+CORNER_EXIT_SECONDS = 0.20
+CORNER_EXIT_MARGIN = 8
+FIRST_ENTRY_MIN_SPEED = 48
+FIRST_EXIT_SPEED = 36
+FIRST_EXIT_HOLD_S = 0.45
+EXIT_ALIGN_SECONDS = 0.70
+EXIT_ALIGN_SPEED = 35
+
+# ================================================================ 차의 움직임 (오도메트리 / 유실 탐색)
+# VMAX 맞추기: 기둥을 치우고 빨간 선에 세워 --from AI로 한 바퀴. 돌아왔을 때 화면의 '거리'가 33W 근처여야 한다
+# 아니면 새 값 = 지금 값 x 33 / 화면 거리. 많이 틀리면 주차1이나 풍차 마커를 지나친다
+VMAX = 2.6                          # 출력 100일 때 1초에 가는 거리 (W)
+WHEEL_HALF = 0.245                  # 두 바퀴 간격의 절반 (W)
+MOTOR_LAG = 0.09                    # 모터가 따라오는 시간 (초)
+LOST_HOLD, LOST_SEARCH = 0.22, 2.0  # 차선을 놓쳤을 때: 기억한 길로 가는 시간, 찾아보는 시간
+SEARCH_FORWARD = 0                  # 탐색 중 제자리 회전 (코너 이탈 및 오도메트리 오차 방지)
+SEARCH_TURN = 20                    # 탐색 중 회전 출력
+
+# ================================================================ 미션
+FIGURE_STOP_W = 2.3                 # 인형이 이 거리 안이면 정지 (f0038 실측 2.1W 반영)
+FIGURE_CORNER_W = 3.2               # 빨간 선에서 이만큼 가도 안 보이면 AI_CORNER_SPEED로
+FIGURE_END_W = 6.5                  # 빨간 선에서 이만큼 간 뒤로는 인형을 찾지 않고, 기둥을 찾기 시작한다
+SEEN_SPEED = 25                     # 인형이 한 번 보였지만 아직 확실하지 않을 때의 속도
+STOP_SECONDS = 3.15                 # 3초 정지 (미끄러지는 시간까지 넣어 3초를 넘긴다)
+PILLAR_NEAR_CM, PILLAR_CLEAR_SECONDS, PILLAR_PAIR_SECONDS = 12, 0.10, 5.0
+PARK_DETECT_SPEED = 55
+PARK_DRIVE_POWER, PARK_TURN_POWER = 82, 62
+PARK_PREBACK_DEG, PARK_TURN90_DEG, PARK_IN_DEG = 230, 140, 480
+PARK_ALIGN_DEG = 140                # 1차 주차 칸 안 평행 정렬 각도 (입차 140과 대칭)
+PARK_EXIT_TURN_DEG = 155            # 1차 주차 출차 회전각 (145 -> 155, +3도 도로 쪽으로 더 꺾어 2번 기둥 회피)
+PARK_OUT_DEG, PARK_WAIT_SECONDS, PARK_STEP_SECONDS = PARK_IN_DEG + 55, 3.05, 0.12
+LAP_W = 33.0                        # 트랙 한 바퀴. 미션을 놓쳐 한 바퀴 더 돌 때 쓴다
+MARKER_ARM_W, MARKER_END_W = 8.0, 17.0      # 주차1에서 나와 마커를 찾는 구간. 마커 자리를 알면 바로 앞까지 좁힌다
+MARKER_STEP_W = 0.30                # 이만큼 갈 때마다 잠깐 서서 읽는다 (달리면서는 사진이 번져 못 읽는다)
+MARKER_SIZE = 35                    # ArUco 마커 가로 폭이 이 픽셀 이상이면 정지 (고속 모션블러 전 조기 감지)
+PARK2_SLOT_W = 3.3                  # 마지막 코너가 끝난 곳부터 주차2 칸 가운데까지 (W). 자로 재서 차로 폭으로 나눈다
+PARK2_SIGN_W = 1.5                  # 칸 가운데에서 이 거리 안에 보인 주차판만 인정한다 (잘못 본 것 거르기)
+LAST_CORNER_W = 14.5                # 주차1에서 나와 이만큼 간 뒤(마지막 코너 앞)부터 PARK2_SPEED로 천천히
+CORNER_GAP_W = 3.7                  # 마지막 두 코너가 끝나는 곳 사이의 길이 (왼쪽 세로 길). 거리 오차를 스스로 고치는 데 쓴다
+PARK2_PRE_DEG = 0                   # 표지판 감지 후 앞(+)/뒤(-) 미세 위치 보정 (0이면 그 자리에서 바로 회전)
+PARK2_TURN90_DEG = PARK_TURN90_DEG  # 1차 주차와 동일한 90도 회전 각도 (145)
+PARK2_IN_DEG = PARK_IN_DEG          # 1차 주차와 동일한 후진 진입 각도 (435)
+YOLO_SIZE, YOLO_CONF = 320, 0.5
+# 사진 전체를 줄이지 않고 필요한 곳(x1, y1, x2, y2)만 잘라 본다. 같은 시간에 훨씬 크게 보인다
+VIEWS = {"figure": (140, 0, 640, 400), "park": (0, 0, 400, 400)}
+STAGES = ("START", "AI", "PARK1", "MQTT", "PARK2", "END")
+
+
+def clamp(value, low, high):
+    return max(low, min(high, value))
+
+
+def image_bottom():
+    """카메라 바로 아래에서 화면 맨 아래 바닥까지 거리 (W)"""
+    s, c = np.sin(np.radians(CAMERA_PITCH_DEG)), np.cos(np.radians(CAMERA_PITCH_DEG))
+    b = (ROI_BOTTOM - 1 - FRAME_HEIGHT / 2) / FOCAL_PX
+    return float((c - b * s) / (s + b * c) / LANE_WIDTH_PER_HEIGHT)
+
+
+AXLE_BEHIND = CAMERA_AHEAD + image_bottom()     # 화면 맨 아래 바닥에서 바퀴 축까지 거리 (W)
+
+
+def yellow_pixels(bgr):
+    """노란 선 후보 픽셀 (255). 보통 노란색(HSV) + 하얗게 뜬 노란색(Lab b)."""
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    low, high = YELLOW_HUE
+    normal = cv2.inRange(hsv, (low, *YELLOW_NORMAL_SV), (high, 255, 255))
+    b = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)[:, :, 2]
+    p_low, p_high = YELLOW_PALE_HUE
+    pale = ((b >= YELLOW_LAB_B_MIN) & (hsv[:, :, 2] >= YELLOW_PALE_V_MIN)
+            & (hsv[:, :, 0] >= p_low) & (hsv[:, :, 0] <= p_high))
+    normal[pale] = 255
+    return normal
+
+
+def _arc(x0, y0, heading, curve, t, side=0.0):
+    """(x0, y0)에서 heading 방향으로 곡률 curve 원호를 t만큼 간 점, 오른쪽으로 side 떨어진 곳."""
+    half = curve * t / 2
+    chord = t * np.sinc(half / np.pi)
+    angle = heading + curve * t
+    return (x0 + chord * np.sin(heading + half) + side * np.cos(angle),
+            y0 + chord * np.cos(heading + half) - side * np.sin(angle))
+
+
+def _arc_distance(dx, dy, heading, curve):
+    """원호 시작점 기준 상대 좌표 -> (좌우 거리, 원호를 따라간 거리, 유효)."""
+    c, s = np.cos(heading), np.sin(heading)
+    side, ahead = c * dx - s * dy, s * dx + c * dy
+    a = curve * (side ** 2 + ahead ** 2) - 2 * side
+    distance = -a / (1 + np.sqrt(np.maximum(0.0, 1 + curve * a)))
+    if abs(curve) > 1e-6:
+        travel = np.arctan2(curve * ahead, 1 - curve * side) / curve
+    else:
+        travel = ahead
+    valid = (ahead > -0.4) & (1 - curve * side > 0.0)
+    return distance, travel, valid
+
+
+class RacingLine:
+    """주차 전 구간(우회전1 -> 우회전2 -> 좌회전1 -> 기둥)별 최적 라인 오프셋(W) 관리."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.phase = "START"    # START -> R1 -> R2 -> L1 -> DONE
+        self.right_deg = 0.0
+        self.offset = 0.0
+
+    def step(self, dt, near_s, far_s, w_rad_s, pillar_state, stage="PARK1"):
+        """현재 주행 상태에 맞는 부드러운 라인 오프셋(W) 반환."""
+        if pillar_state in ("DONE", "OFF") or stage in ("MQTT", "PARK2", "END"):
+            self.phase = "DONE"
+            target = 0.0
+        elif pillar_state in ("PASS_FIRST", "WAIT_SECOND"):
+            target = LINE_PILLAR
+        else:
+            bend_r = max(near_s, far_s)
+            bend_l = min(near_s, far_s)
+            if self.phase == "START" and bend_r > 0.45:
+                self.phase = "R1"
+            if self.phase == "R1":
+                if w_rad_s > 0:
+                    self.right_deg += math.degrees(w_rad_s * dt)
+                if self.right_deg >= FIRST_RIGHT_END_DEG:
+                    self.phase = "R2"
+            if self.phase in ("R1", "R2") and bend_l < -0.45:
+                self.phase = "L1"
+            elif self.phase == "L1" and abs(near_s) < 0.25 and abs(far_s) < 0.25:
+                self.phase = "POST_L1"
+
+            if self.phase == "R1":
+                target = LINE_RIGHT_1
+            elif self.phase == "R2":
+                target = LINE_RIGHT_2
+            elif self.phase == "L1":
+                target = LINE_LEFT_1
+            elif self.phase == "POST_L1":
+                target = LINE_PILLAR
+            else:
+                target = 0.0
+
+        target = clamp(target, -LINE_OFFSET_LIMIT, LINE_OFFSET_LIMIT)
+        max_step = LINE_CHANGE_RATE * max(dt, 0.01)
+        self.offset += clamp(target - self.offset, -max_step, max_step)
+        self.offset = clamp(self.offset, -LINE_OFFSET_LIMIT, LINE_OFFSET_LIMIT)
+        return self.offset
+
+
+def _support_stats(pts, inside, d):
+    """좌/우 각 선의 길이를 별도 계산 (90도 급커브 가로선 대응: max(ptp(x), ptp(y)))."""
+    groups = [inside & (d < 0), inside & (d >= 0)]
+    spans = [float(np.ptp(pts[g], axis=0).max()) if g.sum() >= 5 else 0.0 for g in groups]
+    return groups, spans
+
+
+class LaneTracker:
+    """중심 경로 (offset, heading, 가까운 곡률, 먼 곡률)를 추적한다 (V3 안정화 통합). 모두 오른쪽이 +."""
+
+    def __init__(self):
+        pitch = np.radians(CAMERA_PITCH_DEG)
+        self.sin, self.cos = np.sin(pitch), np.cos(pitch)
+        self.y_bottom = 0.0
+        self.y_bottom = float(self.to_ground(FRAME_WIDTH / 2, ROI_BOTTOM - 1)[1])
+        xs, ys = np.meshgrid(np.arange(ROI_LEFT, ROI_RIGHT), np.arange(ROI_TOP, ROI_BOTTOM))
+        gx, gy = self.to_ground(xs, ys)
+        self.ground_x, self.ground_y = gx.astype(np.float32), gy.astype(np.float32)
+        b = (np.arange(ROI_TOP, ROI_BOTTOM) - FRAME_HEIGHT / 2) / FOCAL_PX
+        depth = self.sin + b * self.cos
+        px_per_w = FOCAL_PX * np.maximum(depth, 1e-3) * LANE_WIDTH_PER_HEIGHT
+        self.half_thickness = np.maximum(MAX_LINE_THICKNESS_W * px_per_w / 2, 1.0).astype(
+            np.float32)[:, None]
+        self.far_rows = (depth < 0.02) | (self.ground_y[:, 0] > VIEW_AHEAD)
+        self.path = np.zeros(4)
+        self.lane_width = 1.0
+        self.tracking = False
+        self.sides = "--"
+        self.width = None
+        self.recheck = 0
+        self.quality = 0.0
+        self.misses = 0
+        self.mode = "INIT"
+        self.kept = 0
+        self.blocked = False
+        shape = (ROI_BOTTOM - ROI_TOP, ROI_RIGHT - ROI_LEFT)
+        self.raw_mask = np.zeros(shape, np.uint8)
+        self.mask = np.zeros(shape, np.uint8)
+        self.lane_mask = np.zeros(shape, np.uint8)
+        self.points = np.empty((0, 2))
+
+    def reset(self):
+        """넓은 재탐색으로 바꾼다. 마지막 경로(self.path)는 시드용으로 기억해 둔다."""
+        self.tracking = False
+        self.quality = 0.0
+        self.misses = 0
+        self.sides = "--"
+        self.blocked = False
+
+    def moved(self, forward, turn):
+        """race_drive 호환용 인터페이스 (2-원호 트래커는 프레임마다 직접 갱신)."""
+        pass
+
+    # ----- 좌표 변환
+    def to_ground(self, x, y):
+        a = (np.asarray(x, dtype=float) - FRAME_WIDTH / 2) / FOCAL_PX
+        b = (np.asarray(y, dtype=float) - FRAME_HEIGHT / 2) / FOCAL_PX
+        d = self.sin + b * self.cos
+        return (a / d / LANE_WIDTH_PER_HEIGHT,
+                (self.cos - b * self.sin) / d / LANE_WIDTH_PER_HEIGHT - self.y_bottom)
+
+    def to_image(self, x, y):
+        x = np.asarray(x) * LANE_WIDTH_PER_HEIGHT
+        y = (np.asarray(y) + self.y_bottom) * LANE_WIDTH_PER_HEIGHT
+        depth = np.maximum(y * self.cos + self.sin, 1e-3)
+        return (FRAME_WIDTH / 2 + FOCAL_PX * x / depth,
+                FRAME_HEIGHT / 2 + FOCAL_PX * (self.cos - y * self.sin) / depth)
+
+    # ----- 노란 선
+    def yellow_mask(self, frame, exclude_boxes=None):
+        mask = yellow_pixels(frame[ROI_TOP:ROI_BOTTOM, ROI_LEFT:ROI_RIGHT])
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        cy0 = max(0, CHASSIS_MASK_Y - ROI_TOP)
+        cx0 = max(0, CHASSIS_MASK_X[0] - ROI_LEFT)
+        cx1 = min(mask.shape[1], CHASSIS_MASK_X[1] - ROI_LEFT)
+        if cy0 < mask.shape[0] and cx0 < cx1:
+            mask[cy0:, cx0:cx1] = 0
+        self.raw_mask = mask.copy()
+        mask[self.far_rows] = 0
+        inside = cv2.distanceTransform(mask, cv2.DIST_L2, 3)
+        core = np.where(inside > self.half_thickness, 0, 255).astype(np.uint8)
+        if (core == 0).any():
+            to_core = cv2.distanceTransform(core, cv2.DIST_L2, 3)
+            mask[to_core <= self.half_thickness + 2] = 0
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        x, y, w, h = stats[:, 0], stats[:, 1], stats[:, 2], stats[:, 3]
+        at_edge = (x == 0) | (x + w == mask.shape[1]) | (y + h == mask.shape[0])
+        keep = np.where(np.maximum(w, h) >= np.where(at_edge, 8, 25), 255, 0).astype(np.uint8)
+        keep[0] = 0
+        m = keep[labels]
+        # V3: YOLO 박스 안쪽 노이즈만 지우고, 박스 밖으로 이어지는 가는 차선은 보존
+        self.kept = 0
+        if exclude_boxes:
+            mh, mw = m.shape
+            for bx1, by1, bx2, by2 in exclude_boxes:
+                l = max(0, int(bx1) - ROI_LEFT - 6)
+                r = min(mw, int(bx2) - ROI_LEFT + 6)
+                t = max(0, int(by1) - ROI_TOP - 6)
+                b = min(mh, int(by2) - ROI_TOP + 6)
+                if l >= r or t >= b:
+                    continue
+                u, v = max(0, l - 24), max(0, t - 24)
+                patch = m[v:min(mh, b + 24), u:min(mw, r + 24)]
+                n, ids, pstats, _ = cv2.connectedComponentsWithStats(patch, 8)
+                keep_line = np.zeros(n, bool)
+                for j in range(1, n):
+                    px, py, dx, dy, area = pstats[j]
+                    exits = sum((px + u < l - 10 or px + u <= 2,
+                                 px + u + dx > r + 10 or px + u + dx >= mw - 2,
+                                 py + v < t - 10 or py + v <= 2,
+                                 py + v + dy > b + 10 or py + v + dy >= mh - 2))
+                    mid_row = min(mh - 1, max(0, py + v + dy // 2))
+                    max_thick = max(18.0, float(self.half_thickness[mid_row, 0]) * 2.5)
+                    if exits >= 2 and max(dx, dy) >= 45 and area / max(dx, dy) < max_thick:
+                        keep_line[j] = True
+                roi = m[t:b, l:r]
+                roi[~keep_line[ids[t - v:b - v, l - u:r - u]]] = 0
+                self.kept += int(np.count_nonzero(roi))
+        return m
+
+    def ground_points(self, mask):
+        index = np.flatnonzero(mask)
+        if index.size == 0:
+            return np.empty((0, 2))
+        x, y = self.ground_x.ravel()[index], self.ground_y.ravel()[index]
+        cell = (np.floor(x / 0.05).astype(np.int64) + 1000) * 10000 + np.floor(y / 0.05).astype(np.int64)
+        _, inverse, counts = np.unique(cell, return_inverse=True, return_counts=True)
+        return np.column_stack((np.bincount(inverse, x) / counts, np.bincount(inverse, y) / counts))
+
+    def lane_corridor(self, mask):
+        index = np.flatnonzero(mask)
+        inside = np.zeros(mask.size, np.uint8)
+        if index.size:
+            x, y = self.ground_x.ravel()[index], self.ground_y.ravel()[index]
+            if self.tracking:
+                distance, valid = self.lateral(np.column_stack((x, y)), self.path)
+                keep = (valid
+                        & (np.abs(distance) <= self.lane_width / 2 + CORRIDOR_MARGIN)
+                        & (np.abs(distance) >= CENTER_NOISE_HALF_W))
+            else:
+                keep = (np.abs(x) <= COLD_HALF_WIDTH) & (y <= COLD_AHEAD)
+            inside[index[keep]] = 255
+        return inside.reshape(mask.shape)
+
+    # ----- 경로 맞추기
+    @staticmethod
+    def lateral(points, path):
+        offset, heading, near, far = path
+        distance, travel, valid = _arc_distance(points[:, 0] - offset, points[:, 1], heading, near)
+        beyond = travel > PATH_SPLIT
+        if beyond.any():
+            x1, y1 = _arc(offset, 0.0, heading, near, PATH_SPLIT)
+            d2, _, v2 = _arc_distance(points[beyond, 0] - x1, points[beyond, 1] - y1,
+                                      heading + near * PATH_SPLIT, far)
+            distance = distance.copy()
+            distance[beyond], valid[beyond] = d2, v2
+        return distance, valid
+
+    def residual(self, points, path):
+        distance, valid = self.lateral(points, path)
+        half = self.lane_width / 2
+        return np.where(distance >= 0, distance - half, distance + half), distance, valid
+
+    def refine(self, points, start, prior):
+        path = np.array(start, dtype=float)
+        minimum = MIN_TRACK_POINTS if self.tracking else MIN_FIT_POINTS
+        step = 1e-4
+        for i in range(7):
+            error, distance, valid = self.residual(points, path)
+            gate = FIT_GATE * (1.5 if i < 3 else 1.0)
+            ok = valid & (np.abs(error) < gate)
+            if ok.sum() < minimum:
+                return None
+            _, spans = _support_stats(points, ok, distance)
+            short = max(0.0, 1.0 - max(spans) / FULL_FIT_SPAN)
+            reg = np.array([2.0, 3.0, 0.06, 0.12]) + short * np.array([0.0, 35.0, 40.0, 55.0])
+            used = points[ok]
+            jacobian = np.empty((len(used), 4))
+            for k in range(4):
+                moved = path.copy()
+                moved[k] += step
+                jacobian[:, k] = (self.lateral(used, moved)[0] - distance[ok]) / step
+            w = (1.0 - (error[ok] / gate) ** 2) ** 2
+            jt = jacobian.T * w
+            matrix = jt @ jacobian + np.diag(reg)
+            vector = jt @ error[ok] + reg * (path - prior)
+            pair = np.array([0.0, 0.0, 1.0, -1.0])
+            matrix += (0.035 * CURVE_PAIR_WEIGHT) * np.outer(pair, pair)
+            vector += (0.035 * CURVE_PAIR_WEIGHT) * (path[2] - path[3]) * pair
+            try:
+                delta = np.clip(np.linalg.solve(matrix, -vector), -0.3, 0.3)
+            except np.linalg.LinAlgError:
+                return None
+            path += delta
+            path[2:] = np.clip(path[2:], -MAX_CURVATURE, MAX_CURVATURE)
+            if np.abs(delta).max() < 1e-3 and i >= 3:
+                break
+        error, distance, valid = self.residual(points, path)
+        inlier = valid & (np.abs(error) < FIT_GATE)
+        if inlier.sum() < minimum or not np.isfinite(path).all():
+            return None
+        support = float(np.sum(1.0 - (error[inlier] / FIT_GATE) ** 2))
+        return path, support, inlier, distance
+
+    def conflict(self, p, pts):
+        """관측된 경계선이 예상 중앙 경로(±0.14W)를 가로지르는지 검사 (REFIT 트리거용)."""
+        if len(pts) < 4:
+            return False
+        d, v = self.lateral(pts, p)
+        hit = pts[v & (np.abs(d) < 0.14) & (pts[:, 1] > 0.24) & (pts[:, 1] < 1.72)]
+        return len(hit) >= 4 and float(np.ptp(hit, axis=0).max()) > 0.105
+
+    def choose(self, pts, wide=False, check=None):
+        if len(pts) < (MIN_TRACK_POINTS if self.tracking else MIN_FIT_POINTS):
+            return None
+        prior = self.path
+        if check is not None:
+            seeds = [prior + np.array([0.0, 0.0, 0.0, k - prior[3]]) for k in (-1.15, 1.15, 0.0)] + [np.zeros(4)]
+        else:
+            seeds = [prior]
+            if wide:
+                seeds.append(np.zeros(4))
+            for s in (-1.0, 1.0):
+                seeds.extend([prior + np.array([0.0, 0.0, 0.0, s * 0.95]),
+                              prior + np.array([0.0, 0.0, s * 0.6, s * 0.6])])
+                if wide:
+                    seeds.append(np.array([0.0, 0.35 * s, 0.0, 0.0]))
+        best = None
+        for seed in seeds:
+            result = self.refine(pts, seed, prior)
+            if result is None:
+                continue
+            p, n, ok, d = result
+            if abs(p[0]) > 0.75 or abs(p[1]) > 1.15:
+                continue
+            diff = np.abs(p - prior)
+            groups, spans = _support_stats(pts, ok, d)
+            both = min(spans) >= 0.16
+            span = max(spans)
+            if span < (MIN_SPAN if self.tracking else 0.35):
+                continue
+            if not self.tracking and not both:
+                continue
+            if self.tracking and (diff[0] > (0.26 if both else 0.15) or diff[1] > (0.40 if both else 0.23)):
+                continue
+            width = None
+            if both:
+                width = float(np.median(d[groups[1]]) - np.median(d[groups[0]]))
+                if not 0.79 <= width / self.lane_width <= 1.21:
+                    continue
+            if pts[ok, 1].min() > 0.80:
+                continue
+            if check is not None and (not both or self.conflict(p, check)):
+                continue
+            score = n + 5.0 * min(1.0, min(spans)) - float(diff @ np.array([17.0, 7.0, 2.0, 1.0]))
+            if best is None or score > best[0]:
+                best = (score, p, spans, width, ok, n)
+            if both and span > 0.65 and n > 0.80 * len(pts):
+                break
+        return best
+
+    def update(self, frame, exclude_boxes=None):
+        """V3 안정화 추적: 폭·지지길이·충돌 검증 + 실패 누적 시 REFIT 재획득."""
+        self.mask = self.yellow_mask(frame, exclude_boxes=exclude_boxes)
+        self.lane_mask = self.lane_corridor(self.mask)
+        self.points = self.ground_points(self.lane_mask)
+        result = self.choose(self.points, not self.tracking)
+        self.mode = "FIT"
+        self.blocked = False
+
+        zone = (np.abs(self.ground_x) < 1.18) & (self.ground_y < 1.75)
+        wide = np.where(zone, self.mask, 0).astype(np.uint8)
+        audit = self.ground_points(wide)
+        if result is not None:
+            self.blocked = self.conflict(result[1], audit)
+        if self.blocked or (result is None and self.tracking and self.misses >= 1):
+            refit = self.choose(audit, True, check=audit)
+            if refit is not None:
+                result = refit
+                self.points, self.lane_mask = audit, wide
+                self.mode = "REFIT"
+                self.blocked = False
+            elif self.blocked:
+                result = None
+
+        self.width = None
+        self.sides = "--"
+        if result is None:
+            self.mode = "CROSS" if self.blocked else "LOST"
+            self.quality = 0.0
+            self.misses += 1
+            if self.misses >= 3:
+                self.reset()
+            return False
+
+        _, p, spans, self.width, ok, n = result
+        self.sides = ("L" if spans[0] >= 0.16 else "-") + ("R" if spans[1] >= 0.16 else "-")
+        self.quality = min(1.0, max(spans) / 0.80) * min(1.0, n / max(1, int(ok.sum())))
+        if self.width is None:
+            self.quality *= 0.60
+        elif min(spans) > 0.60 and float(np.abs(p[2:]).max()) < 0.30:
+            self.lane_width += LANE_WIDTH_LEARN * (clamp(self.width, *LANE_WIDTH_LIMITS) - self.lane_width)
+
+        gain = (0.38 + 0.43 * self.quality) if self.tracking else 1.0
+        proposed = self.path + gain * (p - self.path)
+        if self.conflict(proposed, audit):
+            if self.conflict(p, audit):
+                self.blocked = True
+                self.mode = "CROSS"
+                self.quality = 0.0
+                self.sides = "--"
+                self.misses += 1
+                if self.misses >= 3:
+                    self.reset()
+                return False
+            proposed = p.copy()
+        self.path = proposed
+        self.misses = 0
+        self.tracking = True
+        return True
+
+    # ----- 결과 사용
+    def along(self, distance, side=0.0):
+        offset, heading, near, far = self.path
+        t = np.asarray(distance, dtype=float)
+        x, y = _arc(offset, 0.0, heading, near, np.minimum(t, PATH_SPLIT), side)
+        x1, y1 = _arc(offset, 0.0, heading, near, PATH_SPLIT)
+        x2, y2 = _arc(x1, y1, heading + near * PATH_SPLIT, far, np.maximum(t - PATH_SPLIT, 0.0), side)
+        beyond = t > PATH_SPLIT
+        return np.where(beyond, x2, x), np.where(beyond, y2, y)
+
+    def bend(self):
+        return float(np.abs(self.path[2:]).max())
+
+    def targets(self, side=0.0):
+        """V3: 급커브에서 경로가 되돌아갈 때 최초 전방 정점까지만 보간. side=라인 오프셋(W)."""
+        t = np.linspace(0.0, min(VIEW_AHEAD, 2.6), 85)
+        x, y = self.along(t, side=side)
+        end = np.flatnonzero(np.diff(y) <= 0)
+        stop = int(end[0]) + 1 if len(end) else len(t)
+        u, v = self.to_image(x[:stop], y[:stop])
+        rows = [STEER_ROW_NEAR, STEER_ROW_FAR]
+        return np.interp(rows, v[::-1], u[::-1]), bool(v[-1] <= rows[1])
+
+    def center_x_at_row(self, row):
+        """추적한 차선 중앙이 화면 row 줄을 지나는 x 픽셀."""
+        if row in (STEER_ROW_NEAR, STEER_ROW_FAR):
+            return float(self.targets()[0][int(row == STEER_ROW_FAR)])
+        t = np.linspace(0.0, VIEW_AHEAD + 1.0, 120)
+        x, y = self.along(t)
+        u, v = self.to_image(x, y)
+        u, v = u[y > -0.3], v[y > -0.3]
+        cross = np.flatnonzero((v[:-1] >= row) & (v[1:] < row))
+        if cross.size:
+            k = cross[0]
+            r = (v[k] - row) / (v[k] - v[k + 1])
+            return float(u[k] + r * (u[k + 1] - u[k]))
+        return float(u[np.argmin(np.abs(v - row))])
+
+    def draw(self, frame):
+        view = frame.copy()
+        roi = view[ROI_TOP:ROI_BOTTOM, ROI_LEFT:ROI_RIGHT]
+        roi[self.mask > 0] = (255, 120, 0)          # 파랑: 차로 밖
+        roi[self.lane_mask > 0] = (255, 0, 255)     # 보라: 계산에 사용
+        t = np.linspace(0, min(1.8, VIEW_AHEAD), 40)
+        half = self.lane_width / 2
+        if self.tracking:
+            for side in (-half - CORRIDOR_MARGIN, half + CORRIDOR_MARGIN):
+                u, v = self.to_image(*self.along(t, side))
+                line = np.clip(np.column_stack((u, v)), -5000, 5000).astype(np.int32)
+                cv2.polylines(view, [line], False, (160, 160, 160), 1)
+        else:
+            corners = [(-COLD_HALF_WIDTH, 0), (-COLD_HALF_WIDTH, COLD_AHEAD),
+                       (COLD_HALF_WIDTH, COLD_AHEAD), (COLD_HALF_WIDTH, 0)]
+            u, v = self.to_image(*np.array(corners).T)
+            cv2.polylines(view, [np.column_stack((u, v)).astype(np.int32)], True, (160, 160, 160), 1)
+        seen, guessed = (0, 255, 0), (0, 165, 255)
+        for side, color in ((-half, seen if "L" in self.sides else guessed), (0.0, (0, 0, 255)),
+                            (half, seen if "R" in self.sides else guessed)):
+            u, v = self.to_image(*self.along(t, side))
+            line = np.clip(np.column_stack((u, v)), -5000, 5000).astype(np.int32)
+            cv2.polylines(view, [line], False, color, 2)
+        cv2.putText(view, f"V3 {self.mode} Q={self.quality:.2f} {self.sides} kept={self.kept}",
+                    (10, FRAME_HEIGHT - 16), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (255, 255, 255), 2)
+        return view
+
+    def draw_mask(self):
+        view = np.zeros((*self.raw_mask.shape, 3), np.uint8)
+        view[self.mask > 0] = (255, 120, 0)
+        view[self.lane_mask > 0] = (255, 255, 255)
+        far = np.flatnonzero(~self.far_rows)
+        if far.size and far[0] > 0:
+            cv2.line(view, (0, int(far[0])), (view.shape[1] - 1, int(far[0])), (0, 0, 160), 1)
+        return view
+
+
+def ground_distance(tracker, box):
+    """네모 아래쪽 가운데가 닿은 바닥까지, 바퀴 축에서 앞으로 몇 W인지."""
+    x1, _, x2, y2 = box
+    return float(tracker.to_ground((x1 + x2) / 2, min(y2, FRAME_HEIGHT - 1))[1]) + AXLE_BEHIND
+
+
+def ground_lateral(tracker, box):
+    """네모 아래쪽 가운데가 닿은 바닥의 좌우 위치 (오른쪽 +, 단위 W)."""
+    x1, _, x2, y2 = box
+    return float(tracker.to_ground((x1 + x2) / 2, min(y2, FRAME_HEIGHT - 1))[0])
+
+
+def find_marker(frame):
+    """풍차 마커(TARGET_ID)의 네모. 없으면 None."""
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    book = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+    if hasattr(cv2.aruco, "ArucoDetector"):
+        corners, ids, _ = cv2.aruco.ArucoDetector(book).detectMarkers(gray)
+    else:
+        corners, ids, _ = cv2.aruco.detectMarkers(gray, book)
+    for c, i in zip(corners, [] if ids is None else ids.ravel()):
+        if i == TARGET_ID:
+            low, high = c[0].min(0), c[0].max(0)
+            return float(low[0]), float(low[1]), float(high[0]), float(high[1])
+    return None
+
+
+class Eyes(threading.Thread):
+    """무거운 인식(YOLO, 마커)은 따로 돌린다. 차선 주행은 기다리지 않는다."""
+
+    def __init__(self, strict=True):
+        """strict가 아니면 학습 파일이 없어도 시작한다 (차선, 주차1, 풍차 연습용)"""
+        super().__init__(daemon=True)
+        files, self.models, self.want, self.job, self.out, self.sure = {}, {}, None, None, None, 0.0
+        blank = np.zeros((YOLO_SIZE, YOLO_SIZE, 3), np.uint8)
+        for kind, path, label in (("figure", FIGURE_MODEL, FIGURE_LABEL), ("park", PARK_MODEL, PARK_LABEL)):
+            if not os.path.exists(path):                    # 이 파일이 있는 폴더에서도 찾는다
+                path = os.path.join(os.path.dirname(os.path.abspath(__file__)), path)
+            if not os.path.exists(path):
+                if strict:
+                    raise RuntimeError(f"학습 파일이 없습니다: {path}")
+                print(f"[주의] 학습 파일이 없어 {label!r}은 찾지 못합니다: {path}", flush=True)
+                continue
+            if path not in files:
+                from ultralytics import YOLO
+                model = YOLO(path, task="detect")
+                files[path] = model, model.predict(blank, imgsz=YOLO_SIZE, verbose=False)[0].names      # 첫 실행은 느려서 미리 한다
+            model, names = files[path]
+            index = [i for i, name in names.items() if name == label] or (list(names) if len(names) == 1 else [])
+            if not index:
+                raise RuntimeError(f"{path} 안의 이름은 {list(names.values())}인데 코드는 {label!r}을 찾습니다. 파일 위쪽 이름을 고치세요.")
+            self.models[kind] = model, index[0]
+            print(f"학습 파일 {path}: {kind} = {names[index[0]]!r}", flush=True)
+        self.wake = threading.Event()
+        self.start()
+
+    def post(self, frame, mark):
+        """새 사진을 맡긴다. 아직 보는 중이면 건너뛴다 (밀린 사진은 보지 않는다)."""
+        if self.want and self.job is None:
+            self.job = (self.want, frame, mark)
+            self.wake.set()
+
+    def poll(self):
+        """(찾던 것, 네모 또는 None, 사진 찍은 때의 주행거리) 또는 None"""
+        out, self.out = self.out, None
+        return out if out is not None and out[0] == self.want else None
+
+    def run(self):
+        while True:
+            self.wake.wait()
+            self.wake.clear()
+            want, frame, mark = self.job
+            try:
+                box = self.find(want, frame, VIEWS.get(want))
+            except Exception as error:
+                print(f"[인식 오류] {type(error).__name__}: {error}", flush=True)
+                box = None
+            self.out, self.job = (want, box, mark), None
+
+    def look(self, want, frame, view=None):
+        """멈춰 서서 볼 때: 답이 나올 때까지 기다린다. view가 없으면 사진 전체를 본다."""
+        self.want = None
+        while self.job is not None:
+            time.sleep(0.01)
+        return None if frame is None else self.find(want, frame, view)
+
+    def find(self, want, frame, view=None):
+        """가장 확실한 것 하나의 네모(x1, y1, x2, y2). 없으면 None. view가 없으면 사진 전체를 본다."""
+        if want == "marker":
+            return find_marker(frame)
+        if want not in self.models:
+            return None
+        (model, index), (x1, y1, x2, y2) = self.models[want], view or (0, 0, FRAME_WIDTH, FRAME_HEIGHT)
+        boxes = model.predict(frame[y1:y2, x1:x2], imgsz=YOLO_SIZE, conf=YOLO_CONF, classes=[index], verbose=False)[0].boxes
+        if len(boxes) == 0:
+            return None
+        self.sure, box = max((float(b.conf), b.xyxy[0].tolist()) for b in boxes)
+        return box[0] + x1, box[1] + y1, box[2] + x1, box[3] + y1
+
+
+def open_camera():
+    cap = cv2.VideoCapture(CAMERA_INDEX)
+    if not cap.isOpened():
+        raise RuntimeError("카메라를 열 수 없습니다.")
+    for key, value in ((cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG")), (cv2.CAP_PROP_FRAME_WIDTH, FRAME_WIDTH),
+                       (cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT), (cv2.CAP_PROP_BUFFERSIZE, 1)):
+        cap.set(key, value)
+    cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 3 if CAMERA_EXPOSURE is None else 1)    # 3 = 자동, 1 = 수동
+    if CAMERA_EXPOSURE is not None:
+        cap.set(cv2.CAP_PROP_EXPOSURE, float(CAMERA_EXPOSURE))
+    return cap
+
+
+def read_digits(count=8):
+    """숫자를 count개 치면 엔터 없이 바로 끝난다. 띄어쓰기는 무시, 백스페이스 가능."""
+    try:
+        import termios
+        import tty
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+    except Exception:                               # 진짜 터미널이 아니면 평소처럼 엔터로
+        return "".join(c for c in input("비밀번호: ") if c.isdigit())
+    text = ""
+    try:
+        tty.setcbreak(fd)
+        termios.tcflush(fd, termios.TCIFLUSH)       # 미리 눌린 키는 버린다
+        while len(text) < count:
+            key = sys.stdin.read(1)
+            text = text[:-1] if key in "\x7f\b" else text + key if key.isdigit() else text
+            print(f"\r비밀번호: {text:<{count}}", end="", flush=True)
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        print()
+    return text
+
+
+class Windmill:
+    """풍차와 MQTT로 주고받는다 (본선 wind-01/raspi-13 및 05_mqtt wind-01/team13 양쪽 자동 호환)."""
+
+    def __init__(self):
+        import paho.mqtt.client as mqtt
+        self.base3 = f"{WINDMILL}/{ROBOT}"
+        self.password_msg = None
+        self.result_msg = None
+        self.got_password = threading.Event()
+        self.got_result = threading.Event()
+        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2) if hasattr(mqtt, "CallbackAPIVersion") else mqtt.Client()
+        client.on_connect = self._on_connect
+        client.on_message = self._on_message
+        client.connect(BROKER, PORT, keepalive=30)
+        client.loop_start()
+        self.client = client
+
+    def _on_connect(self, client, *args):
+        topics = [
+            (f"{self.base3}/password", 1),
+            (f"{self.base3}/result", 1),
+            (f"{WINDMILL}/result", 0),
+            (f"{TEAM}/result", 0),
+        ]
+        client.subscribe(topics)
+        print(f"[MQTT] 브로커 {BROKER}:{PORT} 연결됨 ({WINDMILL} / {ROBOT} / {TEAM})", flush=True)
+
+    def _on_message(self, client, userdata, msg):
+        payload = msg.payload.decode().strip()
+        if msg.topic.endswith("/password"):
+            self.password_msg = payload
+            self.got_password.set()
+        elif msg.topic.endswith("/result"):
+            self.result_msg = payload
+            self.got_result.set()
+
+    def _send_connect(self):
+        self.got_password.clear()
+        self.password_msg = None
+        self.client.publish(f"{self.base3}/request", "connect", qos=1)
+        self.client.publish(f"{WINDMILL}/request", f"{WINDMILL} connect")
+        self.client.publish(f"{TEAM}/request", f"{TEAM} connect")
+
+    def pass_gate(self):
+        """연결 요청 전송 -> 비밀번호 수신/확인 -> 8자리 입력 -> GO 또는 success 수신 시 통과."""
+        self._send_connect()
+        print(f"\n\a[MQTT] 연결 요청 전송 ({WINDMILL} / {ROBOT} / {TEAM})", flush=True)
+        if self.got_password.wait(timeout=2.0) and self.password_msg:
+            digits = self.password_msg.replace(" ", "")
+            print(f"=== 풍차 번호:  {digits[:4]} {digits[4:]}  ===", flush=True)
+        else:
+            print("풍차 화면(또는 팀원)의 8자리 비밀번호를 입력하세요:", flush=True)
+        while True:
+            password = read_digits(8)
+            self.got_result.clear()
+            self.result_msg = None
+            self.client.publish(f"{self.base3}/verify", password, qos=1)
+            self.client.publish(f"{WINDMILL}/verify", password)
+            self.client.publish(f"{TEAM}/verify", password)
+            print("[MQTT] 비밀번호 전송 완료 -> 풍차 회전 및 통과 신호 대기 중...", flush=True)
+            if not self.got_result.wait(timeout=15.0):
+                print("[MQTT] 응답 없음(15초). 연결 요청을 다시 보냅니다.", flush=True)
+                self._send_connect()
+                continue
+            if self.result_msg in ("GO", "success"):
+                print(f"[MQTT] {self.result_msg} 수신! 통과 -> 다시 출발합니다.", flush=True)
+                return
+            print(f"[MQTT] 틀림({self.result_msg}). 비밀번호를 다시 입력하세요.", flush=True)
+
+
+class Race:
+    def __init__(self, stage="START", record=None, checking=False):
+        self.stage = stage
+        self.motors = self.distance = self.color = self.eyes = self.windmill = self.writer = self.log = None
+        from HandsON_BuildHat_API import ColorSensor, DistanceSensor, MotorPair
+        self.motors, self.distance, self.color = MotorPair("E", "F"), DistanceSensor("B"), ColorSensor("A")
+        strict = stage == "START" and not checking         # 대회 주행은 하나라도 빠지면 시작하지 않는다
+        self.eyes = Eyes(strict)
+        if stage != "PARK2":
+            try:
+                self.windmill = Windmill()
+            except Exception as error:
+                if strict:
+                    raise RuntimeError(f"풍차({BROKER})에 연결하지 못했습니다: {error}")
+                print(f"[주의] 풍차({BROKER}) 연결 안 됨: {error}", flush=True)
+        self.cap = open_camera()
+        if record:
+            self.writer = cv2.VideoWriter(record, cv2.VideoWriter_fourcc(*"MJPG"), 15, (FRAME_WIDTH, FRAME_HEIGHT))
+            self.log_file = open(os.path.splitext(record)[0] + ".csv", "w", newline="")
+            self.log = csv.writer(self.log_file)
+            self.log.writerow(("time", "stage", "state", "sides", "offset", "heading", "bend", "speed", "turn", "left", "right", "odo"))
+        self.tracker = LaneTracker()
+        self.racing_line = RacingLine()
+        self.speed = self.turn = 0.0                # 지금 내는 속도 / 회전 명령
+        self.near_weight = NEAR_WEIGHT_STRAIGHT     # 듀얼 룩어헤드 혼합비
+        self.near_error = self.far_error = self.steer_error = 0.0
+        self.v = self.w = 0.0                       # 추정한 실제 속도(W/s) / 회전(rad/s)
+        self.odo = FIGURE_END_W if stage == "PARK1" else 0.0        # 달린 거리(W). 빨간 선이 0
+        self.mark, self.rate = self.odo, 0.0        # 이번 미션을 시작한 곳, 1초에 보는 사진 수
+        self.corner = self.corner_before = None     # 마지막 코너가 끝난 곳, 그 앞 코너가 끝난 곳
+        self.previous = self.last_seen = self.started = None
+        self.state, self.search_dir, self.last_print = "wait", 0, 0.0
+        self.pillar, self.pillar_time, self.park1 = "WAIT_FIRST", None, 0.0 if stage == "MQTT" else None
+        self.spots, self.looked = [], 0.0
+        self.last_yolo_box, self.last_yolo_until, self.last_yolo_kind = None, 0.0, ""
+        self.quit_requested = False
+        self.debug_writer = None
+        self.debug_video_path = None
+        if AUTO_RECORD_DEBUG and not checking:
+            rec_dir = os.path.expanduser("~/Desktop")
+            os.makedirs(rec_dir, exist_ok=True)
+            self.debug_video_path = os.path.join(rec_dir, time.strftime("race_%Y%m%d_%H%M%S.avi"))
+            self.debug_writer = cv2.VideoWriter(
+                self.debug_video_path, cv2.VideoWriter_fourcc(*"MJPG"), 15, (FRAME_WIDTH, FRAME_HEIGHT)
+            )
+            print(f"[녹화 시작] {self.debug_video_path}", flush=True)
+
+    # ----- 움직임
+    def drive(self, left, right):
+        self.motors.start_tank(int(round(clamp(left, -100, 100))), int(round(clamp(right, -100, 100))))
+
+    def halt(self, seconds=0.0):
+        """멈추고 기다린다. 미끄러져 간 만큼은 오도메트리에 반영한다."""
+        self.motors.stop()
+        roll = self.v * (MOTOR_LAG + 0.02)
+        self.tracker.moved(roll, self.w * (MOTOR_LAG + 0.02))
+        self.odo += roll
+        self.v = self.w = self.speed = self.turn = 0.0
+        self.near_weight = NEAR_WEIGHT_STRAIGHT
+        if seconds:
+            time.sleep(seconds)
+        self.fresh()
+
+    def fresh(self):
+        """멈춰 있던 동안 쌓인 옛 사진을 버린다."""
+        for _ in range(3):
+            self.cap.grab()
+        self.previous = None
+
+    def read_frame(self):
+        ok, frame = self.cap.read()
+        if not ok or frame is None:
+            return None
+        if frame.shape[:2] != (FRAME_HEIGHT, FRAME_WIDTH):
+            frame = cv2.resize(frame, (FRAME_WIDTH, FRAME_HEIGHT), interpolation=cv2.INTER_AREA)
+        if self.writer is not None:
+            self.writer.write(frame)
+        return frame
+
+    def drive_lane(self, frame, now, limit):
+        """차로 가운데를 따라 달린다. limit = 이번 미션의 속도 상한."""
+        dt = 0.0 if self.previous is None else clamp(now - self.previous, 0.0, 0.2)
+        self.previous = now
+        if dt > 0:
+            self.rate = (1 / dt) if self.rate == 0 else (self.rate + 0.1 * (1 / dt - self.rate))
+        self.tracker.moved(self.v * dt, self.w * dt)
+        self.odo += self.v * dt
+        ex_boxes = [self.last_yolo_box] if (self.last_yolo_box is not None and now <= self.last_yolo_until) else None
+        found = self.tracker.update(frame, exclude_boxes=ex_boxes)
+        if found:
+            self.last_seen = now
+            if abs(self.tracker.path[2]) > 0.6:             # 가까운 구간 곡률로 코너 감지 (AXLE_BEHIND 보정으로 바퀴 축 기준 일치)
+                corner_pos = self.odo + AXLE_BEHIND
+                if self.corner is not None and corner_pos - self.corner > 1.0:
+                    self.corner_before = self.corner        # 직선을 지나 새 코너에 들어섰다
+                self.corner = corner_pos
+        lost = 0.0 if found else 99.0 if self.last_seen is None else now - self.last_seen
+        if lost > LOST_HOLD:
+            left, right = self.search(lost)
+        else:
+            self.state = "track" if found else "hold"
+            left, right = self.follow(dt, limit, found)
+        self.drive(left, right)
+        k = 1 - np.exp(-max(dt, 0.03) / MOTOR_LAG)          # 모터는 명령을 조금 늦게 따라온다
+        self.v += k * ((left + right) / 200 * VMAX - self.v)
+        self.w += k * ((left - right) / 200 * VMAX / WHEEL_HALF - self.w)
+        offset, heading, near_c, far_c = self.tracker.path
+        if self.log is not None:
+            self.log.writerow((f"{now:.3f}", self.stage, self.state, self.tracker.sides, f"{offset:.3f}", f"{np.degrees(heading):.1f}",
+                               f"{near_c:.2f}", f"{self.speed:.0f}", f"{self.turn:.1f}", left, right, f"{self.odo:.2f}"))
+        if now - self.last_print > 0.5:
+            print(f"{self.stage:6s} {self.state:6s}[{self.tracker.sides}] Q={self.tracker.quality:.2f} 옆 {offset:+.2f}W 방향 {np.degrees(heading):+.0f}도 "
+                  f"곡률 {near_c:+.2f}/{far_c:+.2f} L/R={left}/{right} 거리 {self.odo:.1f}W {self.rate:.0f}장/초", flush=True)
+            self.last_print = now
+        if SHOW_WINDOWS or self.debug_writer is not None:
+            view, mask_vis = self.draw_debug(frame, found, left, right, now)
+            if self.debug_writer is not None:
+                self.debug_writer.write(view)
+            if SHOW_WINDOWS:
+                try:
+                    cv2.imshow("Race Drive - Vision & Path", view)
+                    if SHOW_MASK_WINDOW:
+                        cv2.imshow("Race Drive - Yellow Mask", mask_vis)
+                    if cv2.waitKey(1) & 0xFF == ord("q"):
+                        self.quit_requested = True
+                except cv2.error:
+                    pass
+
+    def _wheels(self):
+        """V3: 좌우 속도 비율을 유지하며 출력 상한(100)과 하한(INNER_WHEEL_MIN) 적용."""
+        self.turn = clamp(self.turn, -self.speed, self.speed)
+        scale = min(1.0, 100.0 / max(1.0, self.speed + abs(self.turn)))
+        self.speed *= scale
+        self.turn *= scale
+        left = int(round(clamp(self.speed + self.turn + LEFT_TRIM, INNER_WHEEL_MIN, 100.0)))
+        right = int(round(clamp(self.speed - self.turn + RIGHT_TRIM, INNER_WHEEL_MIN, 100.0)))
+        return left, right
+
+    def follow(self, dt, limit, found):
+        """V3 개선 통합: targets() + 속도비례 차동 조향 + 곡률 FF + 품질(Q) 연동 감속 + 미션 limit."""
+        step_dt = clamp(dt if dt > 0 else 1.0 / 30.0, 0.005, 0.12)
+        tr = self.tracker
+        pillar_zone = (self.stage == "PARK1" and self.pillar in ("PASS_FIRST", "WAIT_SECOND"))
+        top_spd = max(0.0, min(float(limit), float(STRAIGHT_SPEED),
+                               float(PARK_DETECT_SPEED) if pillar_zone else 100.0))
+        low_spd = min(top_spd, float(CORNER_SPEED))
+
+        if not found:
+            # 시간 기반 부드러운 감속 (프레임률 무관, 과거 오차로 조향을 더 키우지 않음)
+            self.speed = max(0.0, min(top_spd, self.speed - SPEED_DOWN_PER_S * step_dt))
+            self.turn = clamp(self.turn * max(0.0, 1.0 - 4.0 * step_dt), -self.speed, self.speed)
+            return self._wheels()
+
+        near_s, far_s = tr.path[2], tr.path[3]
+        near_c, far_c = abs(near_s), abs(far_s)
+        line_off = self.racing_line.step(step_dt, near_s, far_s, self.w, self.pillar, self.stage)
+        (near_x, far_x), far_ok = tr.targets(side=line_off)
+        cx = FRAME_WIDTH / 2 + CAMERA_YAW_PX
+        self.near_error = clamp(near_x - cx, -FRAME_WIDTH / 2, FRAME_WIDTH / 2)
+        self.far_error = clamp(far_x - cx, -FRAME_WIDTH / 2, FRAME_WIDTH / 2)
+
+        bend = max(near_c, NEAR_BLEND_FAR_WEIGHT * far_c)
+
+        # 1) 듀얼 룩어헤드 연속 혼합비 (S자 반전·급코너 진입 시 원거리 60% 선행 반영)
+        mix = clamp((bend - NEAR_BLEND_BEND_LO) / (NEAR_BLEND_BEND_HI - NEAR_BLEND_BEND_LO), 0.0, 1.0)
+        mix = mix * mix * (3.0 - 2.0 * mix)
+        w_target = NEAR_WEIGHT_STRAIGHT + mix * (NEAR_WEIGHT_CURVE - NEAR_WEIGHT_STRAIGHT)
+        s_or_sharp = ((far_c > near_c + 0.40) or (near_s * far_s < -0.15 and far_c >= 0.45)) and (self.near_error * self.far_error <= 0 or abs(self.far_error) < 200)
+        if s_or_sharp and far_ok and not pillar_zone:
+            w_target = min(w_target, 0.40)
+        if pillar_zone:
+            w_target = max(w_target, NEAR_WEIGHT_PILLAR)
+        if tr.quality < 0.45:
+            w_target = max(w_target, 0.80)
+        self.near_weight += clamp(w_target - self.near_weight,
+                                  -NEAR_WEIGHT_SLEW_PER_S * step_dt, NEAR_WEIGHT_SLEW_PER_S * step_dt)
+        w = clamp(self.near_weight, 0.0, 1.0)
+        self.steer_error = e = w * self.near_error + (1.0 - w) * self.far_error
+        # 주차1 완료 후(S코스 포함) 차선 중앙(0.0W) 적극 유지
+        if self.pillar == "DONE" and tr.quality >= 0.50:
+            self.steer_error = e = e + CENTER_KEEP_GAIN_PX * clamp(tr.path[0], -0.35, 0.35)
+
+        # 2) 조향: 데드밴드 + 속도 비례 차동 조향 + 근/원 혼합 곡률 선행 보상(FEED)
+        deadband = 2.0 if pillar_zone else STEER_DEADBAND_PX
+        err_eff = math.copysign(max(abs(e) - deadband, 0.0), e)
+        curve_ff = 0.5 * near_s + 0.5 * far_s
+        ff = FEED * WHEEL_HALF * curve_ff * tr.quality
+        if pillar_zone or (err_eff * curve_ff < 0 and abs(err_eff) > 20.0):
+            ff *= 0.20
+        ratio = clamp(KP * err_eff / 55.0 + ff, -0.90, 0.90)
+        if abs(ratio) > 0.035:
+            self.search_dir = 1 if ratio > 0 else -1
+
+        # 3) 속도: 곡률/먼오차 + 품질(Q) 연동 자동 감속
+        pred_bend = max(near_c, FAR_BEND_WEIGHT * far_c)
+        bend_slow = clamp((pred_bend - SLOW_BEND) / max(FULL_SLOW_BEND - SLOW_BEND, 1e-3), 0.0, 1.0)
+        far_slow = clamp((abs(self.far_error) - FAR_ERR_SLOW_PX)
+                         / max(1.0, FAR_ERR_FULL_SLOW_PX - FAR_ERR_SLOW_PX), 0.0, 1.0)
+        slow = max(bend_slow, far_slow)
+        desired = top_spd - slow * (top_spd - low_spd)
+        if tr.quality < QUALITY_SLOW_CUTOFF or not far_ok:
+            desired = min(desired, low_spd, top_spd * 0.78)
+        if tr.quality < 0.32:
+            desired = min(desired, 30.0)
+
+        self.speed = min(top_spd, self.speed + clamp(desired - self.speed,
+                                                     -SPEED_DOWN_PER_S * step_dt, SPEED_UP_PER_S * step_dt))
+        target_turn = clamp(self.speed * ratio, -TURN_MAX, TURN_MAX)
+        self.turn += clamp(target_turn - self.turn, -TURN_SLEW_PER_S * step_dt, TURN_SLEW_PER_S * step_dt)
+        return self._wheels()
+
+    def draw_debug(self, frame, found, left, right, now):
+        """실시간 디버그 창 2개 생성 (경로+룩어헤드+YOLO박스, 노란선 마스크)."""
+        view = draw(self.tracker, frame, found)
+        cx = int(round(FRAME_WIDTH / 2 + CAMERA_YAW_PX))
+        cv2.circle(view, (cx, STEER_ROW_NEAR), 4, (255, 255, 255), -1)
+        cv2.circle(view, (cx, STEER_ROW_FAR), 4, (255, 255, 255), -1)
+        if found or self.tracker.tracking:
+            blend_row = int(round(self.near_weight * STEER_ROW_NEAR + (1.0 - self.near_weight) * STEER_ROW_FAR))
+            blend_x = int(clamp(cx + self.steer_error, 0, FRAME_WIDTH - 1))
+            cv2.circle(view, (blend_x, blend_row), 6, (0, 255, 255), -1)
+        if self.last_yolo_box is not None and now <= self.last_yolo_until:
+            x1, y1, x2, y2 = (int(v) for v in self.last_yolo_box)
+            cv2.rectangle(view, (x1, y1), (x2, y2), (255, 0, 255), 2)
+            cv2.putText(view, self.last_yolo_kind, (x1, max(y1 - 6, 15)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 0, 255), 2)
+        offset, heading, near_c, far_c = self.tracker.path
+        lines = (
+            f"[{self.stage}] {self.state}[{self.tracker.sides}] FPS={self.rate:.1f} L/R={left}/{right}",
+            f"offset={offset:+.2f}W head={np.degrees(heading):+.0f}deg curve={near_c:+.2f}/{far_c:+.2f}",
+            f"near={self.near_error:+.0f}px far={self.far_error:+.0f}px err={self.steer_error:+.0f}px wN={self.near_weight:.2f}",
+            f"spd={self.speed:.0f} turn={self.turn:+.1f} odo={self.odo:.1f}W pillar={self.pillar}",
+        )
+        for i, text in enumerate(lines):
+            cv2.putText(view, text, (10, 24 + 22 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.54, (0, 255, 0), 2)
+        mask_vis = self.tracker.draw_mask()
+        cv2.putText(mask_vis, "white=used  blue=outside", (10, 22),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
+        mask_vis = cv2.resize(mask_vis, (480, 360), interpolation=cv2.INTER_NEAREST)
+        return view, mask_vis
+
+    def search(self, lost):
+        """길을 잃음: 마지막으로 휘던 쪽을 먼저 보고, 없으면 반대쪽까지 훑는다. 그래도 없으면 정지."""
+        self.speed = self.turn = 0.0
+        self.near_error = self.far_error = self.steer_error = 0.0
+        self.near_weight = NEAR_WEIGHT_STRAIGHT
+        self.tracker.reset()
+        if self.last_seen is None or lost > LOST_SEARCH:
+            self.state = "stop"
+            return 0, 0
+        self.state = "search"
+        first = self.search_dir or 1
+        direction = first if lost < LOST_HOLD + 0.45 else -first
+        return int(round(SEARCH_FORWARD + direction * SEARCH_TURN)), int(round(SEARCH_FORWARD - direction * SEARCH_TURN))
+
+    # ----- 미션 (True를 돌려주면 이번 사진은 끝)
+    def next(self, stage):
+        clock = "" if self.started is None else f" (출발 후 {time.monotonic() - self.started:.1f}초)"
+        print(f"==== {self.stage} -> {stage}{clock}", flush=True)
+        self.stage, self.mark, self.spots = stage, self.odo, []
+        self.eyes.want = None
+
+    def on_start(self, now, seen):
+        if self.color.get_color() in START_COLORS:
+            self.halt(STOP_SECONDS)
+            self.started, self.odo = time.monotonic(), 0.0          # 시간과 거리는 빨간 선부터 잰다
+            self.next("AI")
+            return True, 0
+        return False, START_SPEED
+
+    def on_ai(self, now, seen):
+        self.eyes.want = "figure"
+        if seen is not None and seen[1] is not None:
+            self.last_yolo_box, self.last_yolo_until, self.last_yolo_kind = seen[1], now + 0.35, "figure"
+            self.spots.append(seen[2] + ground_distance(self.tracker, seen[1]))     # 인형이 서 있는 곳 (주행거리로)
+        sure = self.agree(self.spots)
+        if self.spots and float(np.median(self.spots[-5:])) - self.odo < (FIGURE_STOP_W if sure else FIGURE_STOP_W - 0.4):
+            self.halt()
+            start = time.monotonic()
+            if not sure and not self.still_there(3):   # 한 번만 본 것은 서서 다시 확인한다
+                print("잘못 본 것: 계속 갑니다", flush=True)
+                self.spots = []
+                return True, 0
+            print("인형 발견: 3초 정지", flush=True)
+            time.sleep(max(0.0, STOP_SECONDS - 0.6 - (time.monotonic() - start)))
+            while self.still_there(3) and time.monotonic() - start < 8:     # 아직 안 치웠으면 더 기다린다
+                time.sleep(0.1)
+            time.sleep(max(0.0, STOP_SECONDS - (time.monotonic() - start)))
+            self.fresh()
+            self.next("PARK1")
+            return True, 0
+        if not self.spots and self.odo > FIGURE_END_W:
+            print("[주의] 인형을 못 봤습니다.", flush=True)
+            self.next("PARK1")
+        if self.spots and not sure:                         # 한 번 보였으면 천천히 가며 더 본다
+            return False, SEEN_SPEED
+        return False, AI_SPEED if self.odo < FIGURE_CORNER_W else AI_CORNER_SPEED
+
+    def still_there(self, times):
+        """서 있는 채로 인형을 다시 찾는다. times번 연속 안 보이면 False"""
+        self.fresh()
+        return any(self.eyes.look("figure", self.read_frame(), VIEWS["figure"]) is not None for _ in range(times))
+
+    def on_park1(self, now, seen):
+        if self.odo < FIGURE_END_W:                         # 인형을 치우는 손을 기둥으로 세지 않게
+            return False, STRAIGHT_SPEED
+        if self.second_pillar(now):
+            self.park_right()
+            self.next("MQTT")
+            self.park1 = self.odo
+            return True, 0
+        return False, PARK_DETECT_SPEED
+
+    def on_mqtt(self, now, seen):
+        self.eyes.want = "marker"                           # 달리는 중에 읽히면 바로 선다
+        box = None if seen is None else seen[1]
+        near = MARKER_ARM_W < (self.odo - self.mark) % LAP_W < MARKER_END_W
+        if box is None and near and self.odo - self.looked > MARKER_STEP_W:
+            self.halt(0.25)
+            frame, self.looked = self.read_frame(), self.odo
+            box = None if frame is None else find_marker(frame)
+            if box is None:
+                return True, 0
+        if box is not None and max(box[2] - box[0], box[3] - box[1]) >= MARKER_SIZE:
+            print("풍차 마커 발견: 정지", flush=True)
+            self.halt()
+            if self.windmill is None:
+                print("풍차 없이 연습: 통신은 건너뜀", flush=True)
+            else:
+                self.windmill.pass_gate()
+            self.fresh()
+            self.next("PARK2")
+            return True, 0
+        return False, CORNER_SPEED if near else STRAIGHT_SPEED
+
+    def on_park2(self, now, seen):
+        """주차판은 YOLO로 확인만 하고, 서는 곳은 마지막 코너에서 잰 거리로 정한다."""
+        self.eyes.want = "park"
+        slow = PARK2_SPEED if self.park1 is None or self.odo - self.park1 > LAST_CORNER_W else STRAIGHT_SPEED
+        if self.corner is None or self.corner < self.mark:
+            return False, slow
+        scale = 1.0 if self.corner_before is None else (self.corner - self.corner_before) / CORNER_GAP_W
+        slot = self.corner + PARK2_SLOT_W * (scale if 0.7 < scale < 1.4 else 1.0)
+        if seen is not None and seen[1] is not None:
+            self.last_yolo_box, self.last_yolo_until, self.last_yolo_kind = seen[1], now + 0.35, "park"
+            place = seen[2] + ground_distance(self.tracker, seen[1])
+            print(f"주차판 보임: 칸 가운데에서 {place - slot:+.1f}W", flush=True)
+            self.spots.append(place)
+        if self.odo > slot - self.v * (MOTOR_LAG + 0.05) - 0.02:        # 정지 명령 뒤에 미끄러지는 거리를 뺀다
+            self.halt()
+            sure = self.agree([p for p in self.spots if abs(p - slot) < PARK2_SIGN_W])
+            self.next("END" if self.park_left(check=not sure) else "PARK2")     # 못 봤으면 한 바퀴 더 돈다
+            return True, 0
+        return False, slow
+
+    @staticmethod
+    def agree(places):
+        """최근 인식 중 두 번이 같은 곳을 가리키나 (한 번짜리 오인식은 믿지 않는다)"""
+        last = sorted(places[-6:])
+        return any(b - a < 0.3 for a, b in zip(last, last[1:]))
+
+    def second_pillar(self, now):
+        """첫 기둥 -> 0.18초 이상 벗어남 -> 두 번째 기둥 감지면 즉시 True (vision_parking_drive 검증 방식)."""
+        try:
+            cm = float(self.distance.get_distance_cm())
+        except Exception:
+            cm = -1.0
+        near = 0 < cm < PILLAR_NEAR_CM
+        if self.pillar == "WAIT_FIRST" and near:
+            self.pillar, self.pillar_time = "PASS_FIRST", None
+            print(f"[주차1] 첫 번째 기둥 감지 ({cm:.1f}cm)", flush=True)
+        elif self.pillar == "PASS_FIRST":
+            if near:
+                self.pillar_time = None
+            elif self.pillar_time is None:
+                self.pillar_time = now
+            elif now - self.pillar_time >= PILLAR_CLEAR_SECONDS:
+                self.pillar = "WAIT_SECOND"
+                print("[주차1] 첫 기둥 통과 -> 두 번째 기둥 대기", flush=True)
+        elif self.pillar == "WAIT_SECOND":
+            if near:
+                print(f"[주차1] 두 번째 기둥 감지 ({cm:.1f}cm): 주차 시작", flush=True)
+                return True
+            if self.pillar_time is not None and now - self.pillar_time > PILLAR_PAIR_SECONDS:
+                self.pillar, self.pillar_time = "WAIT_FIRST", None
+                print("[주차1] 두 번째 기둥 타임아웃 -> 첫 기둥부터 다시 대기", flush=True)
+        return False
+
+    def move(self, degrees, left, right):
+        self.motors.move_tank(int(round(degrees)), left, right)
+        time.sleep(PARK_STEP_SECONDS)
+
+    def park_right(self):
+        go, spin = PARK_DRIVE_POWER, PARK_TURN_POWER
+        self.motors.stop()
+        time.sleep(PARK_STEP_SECONDS)
+        self.move(PARK_PREBACK_DEG, -go, -go)
+        self.move(PARK_TURN90_DEG, -spin, spin)
+        self.move(PARK_IN_DEG, -go, -go)
+        self.move(-PARK_TURN90_DEG, -spin, spin)
+        self.motors.stop()
+        print("주차1: 3초 대기", flush=True)
+        time.sleep(PARK_WAIT_SECONDS)
+        self.move(PARK_TURN90_DEG, -spin, spin)
+        self.move(PARK_OUT_DEG, go, go)
+        self.move(-PARK_TURN90_DEG, -spin, spin)
+        self.motors.stop()
+        self.v = self.w = self.speed = self.turn = 0.0
+        self.near_weight = NEAR_WEIGHT_STRAIGHT
+        self.pillar = "DONE"
+        self.racing_line.reset()
+        self.tracker, self.last_seen = LaneTracker(), None  # 차선은 처음부터 다시 찾는다
+        self.fresh()
+
+    def park_left(self, check=False):
+        """1차 주차(park_right) 좌우 미러 후진 주차: 정지 -> 우회전90 -> 후진진입 -> 좌회전90 정렬 -> 종료."""
+        go, spin = PARK_DRIVE_POWER, PARK_TURN_POWER
+        self.motors.stop()
+        time.sleep(PARK_STEP_SECONDS)
+        if check:
+            self.move(PARK2_TURN90_DEG * 0.5, -spin, spin)
+            time.sleep(0.15)
+            self.fresh()
+            if not any(self.eyes.look("park", self.read_frame()) is not None for _ in range(4)):
+                print("[주의] 주차판을 못 봤습니다. 계속 갑니다.", flush=True)
+                self.move(PARK2_TURN90_DEG * 0.5, spin, -spin)
+                self.fresh()
+                return False
+            self.move(PARK2_TURN90_DEG * 0.5, spin, -spin)
+        if PARK2_PRE_DEG > 0:
+            self.move(PARK2_PRE_DEG, go, go)
+        elif PARK2_PRE_DEG < 0:
+            self.move(-PARK2_PRE_DEG, -go, -go)
+        self.move(PARK2_TURN90_DEG, spin, -spin)    # 우회전 90도 (엉덩이가 왼쪽 [P] 칸 향함)
+        self.move(PARK2_IN_DEG, -go, -go)           # 왼쪽 [P] 칸으로 후진 진입
+        self.move(PARK2_TURN90_DEG, -spin, spin)    # 좌회전 90도 ([P] 칸 안 평행 정렬)
+        self.motors.stop()
+        return True
+
+    def run(self):
+        print(f"대회 주행 시작 ({self.stage}부터, 창={SHOW_WINDOWS}). 'q' 또는 Ctrl+C = 정지", flush=True)
+        while self.stage != "END" and not self.quit_requested:
+            frame = self.read_frame()
+            if frame is None:
+                self.motors.stop()
+                time.sleep(0.05)
+                continue
+            now = time.monotonic()
+            self.eyes.post(frame, self.odo)
+            done, limit = getattr(self, "on_" + self.stage.lower())(now, self.eyes.poll())
+            if not done:
+                self.drive_lane(frame, now, limit)
+        if self.started is not None and self.stage == "END":
+            print(f"완주! {time.monotonic() - self.started:.2f}초", flush=True)
+
+    def close(self):
+        try:
+            if self.motors is not None:
+                self.motors.stop()
+        finally:
+            self.cap.release()
+            if self.writer is not None:
+                self.writer.release()
+            if self.debug_writer is not None:
+                self.debug_writer.release()
+                print(f"[녹화 저장 완료] {self.debug_video_path}", flush=True)
+            if self.log is not None:
+                self.log_file.close()
+            if SHOW_WINDOWS:
+                try:
+                    cv2.destroyAllWindows()
+                except cv2.error:
+                    pass
+
+    def check(self):
+        """출발 전 점검. 모터는 움직이지 않는다. 차, 인형, 주차판, 마커를 옮겨 가며 본다. 그림은 check.jpg"""
+        print("점검 시작 (Ctrl+C = 끝). 거리는 바퀴 축에서 앞으로, 단위 W = 차로 폭", flush=True)
+        while True:
+            self.fresh()
+            frame = self.read_frame()
+            if frame is None:
+                print("카메라 사진이 안 들어옴", flush=True)
+                time.sleep(0.5)
+                continue
+            found, words = self.tracker.update(frame), []
+            view = draw(self.tracker, frame, found)
+            words.append(f"차선[{self.tracker.sides}] 옆 {self.tracker.path[0]:+.2f}W" if found else "차선 없음")
+            for kind, name in (("figure", "인형"), ("park", "주차판"), ("marker", "마커")):
+                start = time.monotonic()
+                box = self.eyes.look(kind, frame, VIEWS.get(kind))      # 달릴 때와 똑같이 잘라 본다
+                spent = f"{1000 * (time.monotonic() - start):.0f}ms"
+                if box is None and kind in VIEWS:
+                    box = self.eyes.look(kind, frame)
+                    spent += ", VIEWS 밖" if box is not None else ""
+                if box is None:
+                    words.append(f"{name} 없음 ({spent})")
+                    continue
+                x1, y1, x2, y2 = (int(v) for v in box)
+                size = f"{max(x2 - x1, y2 - y1)}px" if kind == "marker"
